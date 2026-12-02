@@ -221,3 +221,18 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Node / Vite / TypeScript / Testing / Build artifacts
+node_modules/
+dist/
+artifacts/
+playwright-report/
+test-results/
+.cache/
+.env
+.env.*
+*.local
+public/soundfonts/*.sf3
+public/audio/
+*.tsbuildinfo
+

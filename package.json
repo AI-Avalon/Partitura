@@ -1,0 +1,51 @@
+{
+  "name": "partitura",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ブラウザ完結型・クラシック弦楽アンサンブル自動編曲スタジオ",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build && node scripts/postbuild.mjs && node scripts/check-file-size.mjs",
+    "preview": "vite preview --port 4173 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "prepare:soundfont": "node scripts/prepare-soundfont.mjs",
+    "test:musicology": "vitest run tests/musicology",
+    "test:musicxml": "vitest run tests/musicxml",
+    "test:errors": "vitest run tests/errors",
+    "test:e2e": "playwright test",
+    "check:size": "node scripts/check-file-size.mjs",
+    "verify:all": "npm run typecheck && npm run lint && npm run test:musicology && npm run test:musicxml && npm run test:errors && npm run build && npm run test:e2e"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3",
+    "lucide-react": "^1.86.0",
+    "opensheetmusicdisplay": "^3.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "spessasynth_core": "^4.4.15",
+    "spessasynth_lib": "^4.4.12",
+    "tonal": "^6.19.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.65.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "eslint": "^10.0.1",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "fast-xml-parser": "^5.12.1",
+    "globals": "^17.15.0",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.31.1",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

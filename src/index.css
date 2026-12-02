@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #FAF7F0;
+  --bg-surface: #F3EFE4;
+  --bg-sheet: #FFFDF9;
+  --border-hairline: #DDD5C5;
+  --text-primary: #1C2331;
+  --text-secondary: #525C6E;
+  --accent-primary: #1E3A5F;
+  --accent-primary-hover: #162C49;
+  --accent-brass: #9A6B2F;
+  --status-success: #1F6E4A;
+  --status-warning: #9A5B13;
+  --status-warning-bg: #FEF6E6;
+  --status-error: #A62626;
+  --status-error-bg: #FDF0F0;
+}
+
+.dark {
+  --bg-canvas: #0F1724;
+  --bg-surface: #162032;
+  --bg-sheet: #F8F5EC;
+  --border-hairline: #27354D;
+  --text-primary: #EDF2F7;
+  --text-secondary: #A0AEC0;
+  --accent-primary: #6EA8FE;
+  --accent-primary-hover: #8BB9FE;
+  --accent-brass: #D4A15A;
+  --status-success: #48BB78;
+  --status-warning: #F6AD55;
+  --status-warning-bg: #2D2212;
+  --status-error: #FC8181;
+  --status-error-bg: #2D1517;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "Noto Sans JP", "Meiryo", sans-serif;
+  font-feature-settings: "palt" 1, "kern" 1;
+  line-height: 1.8;
+  letter-spacing: 0.045em;
+  line-break: strict;
+  overflow-wrap: break-word;
+  margin: 0;
+  padding: 0;
+}
+
+h1, h2, h3, h4 {
+  line-height: 1.55;
+}
+
+.en-text {
+  letter-spacing: 0;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
