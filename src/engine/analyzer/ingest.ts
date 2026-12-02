@@ -604,7 +604,7 @@ export function ingestAndNormalizeMidi(
   );
 
   const divisions: 24 | 120 = 24;
-  const gridStep = TARGET_PPQ / divisions; // 20 ticks
+  const gridStep = (TARGET_PPQ / divisions) * 3; // 60 ticks = 3 XML divisions (32nd-note clean grid)
 
   const totalScoreTicks =
     measures.length > 0

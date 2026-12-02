@@ -81,12 +81,15 @@ async function listRuns(limit = 5) {
 }
 
 async function getRunsForSha(sha) {
-  const res = await ghFetch(`${API_BASE}/actions/runs?head_sha=${sha}&per_page=10`);
+  const res = await ghFetch(`${API_BASE}/actions/runs?per_page=20`);
   if (!res.ok) {
     throw new Error(`Failed to fetch runs: ${res.status}`);
   }
   const data = await res.json();
-  return data.workflow_runs || [];
+  const prefix = sha.slice(0, 12);
+  return (data.workflow_runs || []).filter(
+    (r) => r.head_sha === sha || r.head_sha.startsWith(prefix) || sha.startsWith(r.head_sha),
+  );
 }
 
 async function watchRuns(targetSha) {

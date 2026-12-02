@@ -1,60 +1,49 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createServer } from 'vite';
 
 const outDir = path.resolve(process.cwd(), 'artifacts', 'qa-xml');
 fs.mkdirSync(outDir, { recursive: true });
 
-// Phase 0 baseline valid MusicXML 4.0 sample (replaced in Phase 2 with real engine output across ensembles & midi_data)
-const phase0Sample = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
-<score-partwise version="4.0">
-  <work>
-    <work-title>Partitura QA Baseline</work-title>
-  </work>
-  <movement-title>String Quartet Sample</movement-title>
-  <identification>
-    <creator type="composer">Public Domain</creator>
-    <creator type="arranger">Partitura 1.0.0</creator>
-    <encoding>
-      <software>Partitura 1.0.0</software>
-      <encoding-date>2026-12-03</encoding-date>
-    </encoding>
-  </identification>
-  <credit page="1">
-    <credit-words default-x="600" default-y="1550" font-size="22" justify="center" valign="top">Partitura QA Baseline</credit-words>
-  </credit>
-  <part-list>
-    <score-part id="P1">
-      <part-name>Violin I</part-name>
-      <part-abbreviation>Vn. I</part-abbreviation>
-      <score-instrument id="P1-I1">
-        <instrument-name>Violin I</instrument-name>
-        <instrument-sound>strings.violin</instrument-sound>
-      </score-instrument>
-      <midi-instrument id="P1-I1">
-        <midi-channel>1</midi-channel>
-        <midi-program>41</midi-program>
-      </midi-instrument>
-    </score-part>
-  </part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes>
-        <divisions>24</divisions>
-        <key><fifths>0</fifths></key>
-        <time><beats>4</beats><beat-type>4</beat-type></time>
-        <clef><sign>G</sign><line>2</line></clef>
-      </attributes>
-      <note>
-        <pitch><step>C</step><octave>5</octave></pitch>
-        <duration>96</duration>
-        <voice>1</voice>
-        <type>whole</type>
-      </note>
-    </measure>
-  </part>
-</score-partwise>
-`;
+const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+try {
+  const { ingestAndNormalizeMidi } = await vite.ssrLoadModule('/src/engine/analyzer/ingest.ts');
+  const { arrangeScore } = await vite.ssrLoadModule('/src/engine/arranger/arrange.ts');
+  const { buildMusicXml } = await vite.ssrLoadModule('/src/export/musicxml/builder.ts');
 
-fs.writeFileSync(path.join(outDir, 'baseline-quartet.musicxml'), phase0Sample, 'utf8');
-console.log('Exported QA MusicXML sample to artifacts/qa-xml/baseline-quartet.musicxml');
+  const midiDir = path.resolve(process.cwd(), 'midi_data');
+  const files = fs.existsSync(midiDir)
+    ? fs.readdirSync(midiDir).filter((f) => /\.(mid|midi)$/i.test(f)).sort()
+    : [];
+
+  if (files.length === 0) {
+    throw new Error('No MIDI files found in midi_data/ for QA sample export.');
+  }
+
+  const firstFile = files[0];
+  const bytes = new Uint8Array(fs.readFileSync(path.join(midiDir, firstFile)));
+  const normalized = ingestAndNormalizeMidi(bytes, { fileName: firstFile });
+
+  for (const ensembleId of ['string_quartet', 'string_quintet_cb']) {
+    const arranged = arrangeScore(normalized, {
+      ensembleId,
+      melodyRotation: 0.75,
+      countermelodyDensity: 0.65,
+      pizzUsage: 0.35,
+      difficulty: 0.6,
+      tempoMultiplier: 1.0,
+      metadata: {
+        title: normalized.title,
+        subtitle: `${ensembleId} QA`,
+        composer: 'YOASOBI (Test Fixture)',
+        arranger: 'Partitura 1.0.0',
+      },
+    });
+    const xml = buildMusicXml(arranged, { encodingDate: '2026-12-03' });
+    const outPath = path.join(outDir, `qa-${ensembleId}.musicxml`);
+    fs.writeFileSync(outPath, xml, 'utf8');
+    console.log(`Exported ${outPath} (${xml.length} chars)`);
+  }
+} finally {
+  await vite.close();
+}

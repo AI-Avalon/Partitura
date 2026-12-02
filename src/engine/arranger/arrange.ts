@@ -413,7 +413,7 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
 
   const profile = getEnsembleProfile(params.ensembleId);
   const channels = assignSafeMidiChannels(profile.parts.length);
-  const gridStep = 480 / normalized.divisions; // 20
+  const gridStep = (480 / normalized.divisions) * 3; // 60 ticks = 3 XML divisions
 
   // Pre-bucket notes by measure
   const melByMeasure: NormalizedNote[][] = Array.from({ length: measures.length }, () => []);
