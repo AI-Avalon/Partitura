@@ -1,0 +1,298 @@
+import { describe, expect, it } from 'vitest';
+import { BasicMIDI } from 'spessasynth_core';
+import { buildSyntheticMidi, loadMidiDataFixtures, type MidiFixture } from '../helpers/midiFixtures';
+import { ingestAndNormalizeMidi } from '../../src/engine/analyzer/ingest';
+import { arrangeScore } from '../../src/engine/arranger/arrange';
+import { ENSEMBLE_PROFILES } from '../../src/engine/playability/ensembles';
+import { getMaxPitchForRole, INSTRUMENT_PROFILES } from '../../src/engine/playability/instruments';
+import { canPlayDoubleStop } from '../../src/engine/playability/doubleStop';
+import { findLilViolationPair } from '../../src/engine/playability/lil';
+import { exportArrangementToMidi } from '../../src/export/midi/exportMidi';
+import type { ArrangeParams } from '../../src/types/arrangement';
+
+function buildSixSyntheticPatterns(): MidiFixture[] {
+  const q = 480;
+  // 1. Melody + Alberti arpeggio accompaniment (16 bars, two distinct sections)
+  const pat1Rh = [];
+  const pat1Lh = [];
+  const alb = [48, 55, 52, 55];
+  for (let bar = 0; bar < 16; bar++) {
+    const t0 = bar * 4 * q;
+    const melPitch = bar < 8 ? 72 + ((bar * 2) % 7) : 76 - (bar % 5);
+    pat1Rh.push({ tick: t0, duration: 2 * q, pitch: melPitch, velocity: 88 });
+    pat1Rh.push({ tick: t0 + 2 * q, duration: 2 * q, pitch: melPitch + 2, velocity: 82 });
+    for (let s = 0; s < 8; s++) {
+      pat1Lh.push({ tick: t0 + s * (q / 2), duration: q / 2, pitch: alb[s % 4], velocity: 70 });
+    }
+  }
+
+  // 2. 3-voice Polyphony
+  const pat2T1 = [];
+  const pat2T2 = [];
+  const pat2T3 = [];
+  for (let bar = 0; bar < 8; bar++) {
+    const t0 = bar * 4 * q;
+    for (let b = 0; b < 4; b++) {
+      pat2T1.push({ tick: t0 + b * q, duration: q, pitch: 72 + ((bar + b) % 8), velocity: 84 });
+      pat2T2.push({ tick: t0 + b * q, duration: q, pitch: 64 + ((bar + b * 2) % 5), velocity: 74 });
+    }
+    pat2T3.push({ tick: t0, duration: 4 * q, pitch: 48 + (bar % 4) * 2, velocity: 78 });
+  }
+
+  // 3. Forte Block Chords
+  const pat3 = [];
+  for (let bar = 0; bar < 8; bar++) {
+    const t0 = bar * 4 * q;
+    for (let b = 0; b < 2; b++) {
+      const t = t0 + b * 2 * q;
+      for (const p of [48, 55, 60, 64, 67, 72]) {
+        pat3.push({ tick: t, duration: 2 * q, pitch: p, velocity: 105 });
+      }
+    }
+  }
+
+  // 4. Meter (4/4 -> 3/4 -> 6/8) & Tempo changes (80 -> 144 -> 96)
+  const pat4 = [];
+  // m1-2: 4/4 (0..3840)
+  for (let i = 0; i < 8; i++) pat4.push({ tick: i * q, duration: q, pitch: 69 + (i % 5), velocity: 86 });
+  // m3-4: 3/4 (3840..6720)
+  for (let i = 0; i < 6; i++) pat4.push({ tick: 3840 + i * q, duration: q, pitch: 71 + (i % 4), velocity: 90 });
+  // m5-6: 6/8 (6720..9600, each bar = 1440 ticks)
+  for (let i = 0; i < 12; i++) pat4.push({ tick: 6720 + i * (q / 2), duration: q / 2, pitch: 74 - (i % 4), velocity: 80 });
+
+  // 5. Dense Low-Bass Mud (C2, E2, G2, B2 clumped low)
+  const pat5 = [];
+  for (let bar = 0; bar < 8; bar++) {
+    const t0 = bar * 4 * q;
+    pat5.push({ tick: t0, duration: 4 * q, pitch: 36, velocity: 84 }); // C2
+    pat5.push({ tick: t0, duration: 4 * q, pitch: 40, velocity: 76 }); // E2 (LIL m3/M3 mud)
+    pat5.push({ tick: t0, duration: 4 * q, pitch: 43, velocity: 74 }); // G2
+    pat5.push({ tick: t0, duration: 4 * q, pitch: 47, velocity: 72 }); // B2
+    pat5.push({ tick: t0, duration: 2 * q, pitch: 72 + (bar % 5), velocity: 90 });
+  }
+
+  // 6. Pure Monophonic Melody with extreme leaps (pitch 30..104)
+  const pat6 = [];
+  const leapPitches = [32, 84, 38, 98, 67, 102, 50, 74, 43, 88, 60, 72, 64, 67, 72, 76];
+  for (let i = 0; i < leapPitches.length; i++) {
+    pat6.push({ tick: i * 2 * q, duration: 2 * q, pitch: leapPitches[i], velocity: 85 });
+  }
+
+  return [
+    {
+      name: 'syn-1-melody-alberti',
+      fileName: 'syn1.mid',
+      source: 'synthetic',
+      bytes: buildSyntheticMidi({
+        tracks: [
+          { name: 'RH', notes: pat1Rh },
+          { name: 'LH', notes: pat1Lh },
+        ],
+      }),
+    },
+    {
+      name: 'syn-2-polyphony',
+      fileName: 'syn2.mid',
+      source: 'synthetic',
+      bytes: buildSyntheticMidi({
+        tracks: [
+          { name: 'Soprano', notes: pat2T1 },
+          { name: 'Alto', notes: pat2T2 },
+          { name: 'Bass', notes: pat2T3 },
+        ],
+      }),
+    },
+    {
+      name: 'syn-3-forte-chords',
+      fileName: 'syn3.mid',
+      source: 'synthetic',
+      bytes: buildSyntheticMidi({ tracks: [{ name: 'Chords', notes: pat3 }] }),
+    },
+    {
+      name: 'syn-4-meter-tempo',
+      fileName: 'syn4.mid',
+      source: 'synthetic',
+      bytes: buildSyntheticMidi({
+        tracks: [{ name: 'Mixed', notes: pat4 }],
+        timeSigs: [
+          { tick: 0, num: 4, den: 4 },
+          { tick: 3840, num: 3, den: 4 },
+          { tick: 6720, num: 6, den: 8 },
+        ],
+        tempos: [
+          { tick: 0, bpm: 80 },
+          { tick: 3840, bpm: 144 },
+          { tick: 6720, bpm: 96 },
+        ],
+      }),
+    },
+    {
+      name: 'syn-5-low-mud',
+      fileName: 'syn5.mid',
+      source: 'synthetic',
+      bytes: buildSyntheticMidi({ tracks: [{ name: 'LowMud', notes: pat5 }] }),
+    },
+    {
+      name: 'syn-6-monophonic-extreme',
+      fileName: 'syn6.mid',
+      source: 'synthetic',
+      bytes: buildSyntheticMidi({ tracks: [{ name: 'Mono', notes: pat6 }] }),
+    },
+  ];
+}
+
+describe('Layer 1: Musicology & Playability across all midi_data + 6 synthetic x 11 ensembles', () => {
+  const realFixtures = loadMidiDataFixtures();
+  const synFixtures = buildSixSyntheticPatterns();
+  const allFixtures = [...realFixtures, ...synFixtures];
+
+  it('has midi_data real fixtures + 6 synthetic patterns ready', () => {
+    expect(realFixtures.length).toBeGreaterThanOrEqual(2);
+    expect(synFixtures.length).toBe(6);
+  });
+
+  for (const fx of allFixtures) {
+    const normalized = ingestAndNormalizeMidi(fx.bytes, { fileName: fx.fileName });
+
+    for (const ens of ENSEMBLE_PROFILES) {
+      it(`${fx.name} -> ${ens.id} obeys all playability, LIL, technique rest, and active-part invariants`, () => {
+        const params: ArrangeParams = {
+          ensembleId: ens.id,
+          melodyRotation: 0.85,
+          countermelodyDensity: 0.85,
+          pizzUsage: 0.5,
+          difficulty: 0.7,
+          tempoMultiplier: 1.0,
+          metadata: {
+            title: fx.name,
+            subtitle: '',
+            composer: 'Test Composer',
+            arranger: 'Partitura',
+          },
+        };
+
+        const result = arrangeScore(normalized, params);
+        expect(result.parts.length).toBe(ens.parts.length);
+        expect(result.measures.length).toBeGreaterThan(0);
+
+        // 1. Per-part checks
+        const activeMeasuresTotal = result.measures.filter((m) =>
+          normalized.notes.some((n) => n.startTick >= m.startTick && n.startTick < m.startTick + m.durationTicks),
+        ).length;
+
+        for (const part of result.parts) {
+          const prof = INSTRUMENT_PROFILES[part.instrument];
+
+          // No silent part > 80% of active measures
+          if (activeMeasuresTotal >= 2) {
+            const silentRatio = 1 - part.activeMeasureCount / activeMeasuresTotal;
+            expect(silentRatio).toBeLessThanOrEqual(0.8);
+          }
+
+          for (let ni = 0; ni < part.notes.length; ni++) {
+            const n = part.notes[ni];
+            const m = result.measures[n.measureIndex];
+            expect(m).toBeDefined();
+
+            // Measure boundary integrity
+            expect(n.startTick).toBeGreaterThanOrEqual(m.startTick);
+            expect(n.startTick + n.durationTicks).toBeLessThanOrEqual(m.startTick + m.durationTicks);
+
+            // Range check
+            const maxAllowed = getMaxPitchForRole(part.instrument, n.role === 'melody', params.difficulty);
+            expect(n.pitch).toBeGreaterThanOrEqual(prof.minPitch);
+            expect(n.pitch).toBeLessThanOrEqual(maxAllowed);
+
+            // violin_duo G3 check
+            if (ens.id === 'violin_duo') {
+              expect(n.pitch).toBeGreaterThanOrEqual(55);
+            }
+
+            // Double stop playability
+            if (n.doubleStopPitch !== undefined) {
+              expect(canPlayDoubleStop(part.instrument, n.pitch, n.doubleStopPitch, params.difficulty)).toBe(true);
+            }
+
+            // Technique switch rest invariants
+            if (ni > 0) {
+              const prev = part.notes[ni - 1];
+              const gapTicks = n.startTick - (prev.startTick + prev.durationTicks);
+              const secPerTick = 60 / (m.bpm * 480);
+              const gapSec = gapTicks * secPerTick;
+              const beatTicks = Math.round((480 * 4) / m.beatType);
+
+              if ((prev.technique === 'pizz') !== (n.technique === 'pizz')) {
+                expect(gapSec).toBeGreaterThanOrEqual(0.5);
+                const reqBeats = m.bpm >= 132 ? 2 : 1;
+                expect(gapTicks).toBeGreaterThanOrEqual(beatTicks * reqBeats);
+              }
+              if (prev.muted !== n.muted) {
+                expect(gapSec).toBeGreaterThanOrEqual(2.0);
+              }
+            }
+          }
+        }
+
+        // 2. Vertical slice LIL & Cello Octet density checks
+        for (let mi = 0; mi < result.measures.length; mi++) {
+          const m = result.measures[mi];
+          const beatTicks = Math.round((480 * 4) / m.beatType);
+          for (let t = m.startTick; t < m.startTick + m.durationTicks; t += beatTicks) {
+            const soundingPitches: number[] = [];
+            for (const part of result.parts) {
+              const found = part.notes.find(
+                (n) => n.measureIndex === mi && n.startTick <= t && n.startTick + n.durationTicks > t,
+              );
+              if (found) soundingPitches.push(found.pitch);
+            }
+            if (soundingPitches.length >= 2) {
+              expect(findLilViolationPair(soundingPitches)).toBeNull();
+            }
+            if (ens.id === 'cello_octet') {
+              const lowCount = soundingPitches.filter((p) => p >= 36 && p <= 48).length;
+              expect(lowCount).toBeLessThanOrEqual(2);
+            }
+          }
+        }
+      });
+    }
+  }
+
+  it('rotates melody across multiple parts when melodyRotation >= 0.8 on multi-section pieces', () => {
+    const fx = allFixtures[0];
+    const normalized = ingestAndNormalizeMidi(fx.bytes, { fileName: fx.fileName });
+    const res = arrangeScore(normalized, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0.9,
+      countermelodyDensity: 0.85,
+      pizzUsage: 0.3,
+      difficulty: 0.6,
+      tempoMultiplier: 1.0,
+      metadata: { title: fx.name, subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+    const partsWithMelody = res.parts.filter((p) => p.notes.some((n) => n.role === 'melody'));
+    expect(partsWithMelody.length).toBeGreaterThanOrEqual(2);
+    const counterNotes = res.parts.flatMap((p) => p.notes.filter((n) => n.role === 'countermelody'));
+    expect(counterNotes.length).toBeGreaterThan(0);
+  });
+
+  it('exports valid SMF1 MIDI binary readable by BasicMIDI', () => {
+    const fx = allFixtures[0];
+    const normalized = ingestAndNormalizeMidi(fx.bytes, { fileName: fx.fileName });
+    const res = arrangeScore(normalized, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0.5,
+      countermelodyDensity: 0.5,
+      pizzUsage: 0.3,
+      difficulty: 0.5,
+      tempoMultiplier: 1.0,
+      metadata: { title: fx.name, subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+    const midBytes = exportArrangementToMidi(res);
+    const parsed = BasicMIDI.fromArrayBuffer(
+      midBytes.buffer.slice(midBytes.byteOffset, midBytes.byteOffset + midBytes.byteLength) as ArrayBuffer,
+      'arranged.mid',
+    );
+    expect(parsed.tracks.length).toBe(4);
+  });
+});
