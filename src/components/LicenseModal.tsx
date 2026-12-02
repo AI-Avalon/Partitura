@@ -28,7 +28,7 @@ export function LicenseModal({ open, onClose }: LicenseModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="max-w-2xl w-full max-h-[85vh] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] flex flex-col shadow-2xl">
+      <div className="max-w-2xl w-full max-h-[85vh] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] flex flex-col shadow-2xl overscroll-contain">
         <div className="px-5 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Scale className="w-5 h-5 text-[var(--accent-brass)]" aria-hidden="true" />

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Sliders, Music, Layers, FileText, RefreshCw } from 'lucide-react';
 import type { ArrangeParams, EnsembleId, ScoreMetadata, TrackSummary } from '../types/arrangement';
 import { ENSEMBLE_PROFILES } from '../engine/playability/ensembles';
@@ -13,7 +14,7 @@ interface StudioSidebarProps {
   onRearrange: () => void;
 }
 
-export function StudioSidebar({
+export const StudioSidebar = memo(function StudioSidebar({
   params,
   tracks,
   isBusy,
@@ -146,6 +147,7 @@ export function StudioSidebar({
               id="meta-title"
               data-testid="meta-title-input"
               type="text"
+              autoComplete="off"
               value={params.metadata.title}
               onChange={(e) => onUpdateMetadata({ title: e.target.value })}
               className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm"
@@ -158,9 +160,10 @@ export function StudioSidebar({
             <input
               id="meta-subtitle"
               type="text"
+              autoComplete="off"
               value={params.metadata.subtitle}
               onChange={(e) => onUpdateMetadata({ subtitle: e.target.value })}
-              placeholder="例：弦楽四重奏版"
+              placeholder="例：弦楽四重奏版…"
               className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm"
             />
           </div>
@@ -173,6 +176,7 @@ export function StudioSidebar({
                 id="meta-composer"
                 data-testid="meta-composer-input"
                 type="text"
+                autoComplete="off"
                 value={params.metadata.composer}
                 onChange={(e) => onUpdateMetadata({ composer: e.target.value })}
                 className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm"
@@ -186,6 +190,7 @@ export function StudioSidebar({
                 id="meta-arranger"
                 data-testid="meta-arranger-input"
                 type="text"
+                autoComplete="off"
                 value={params.metadata.arranger}
                 onChange={(e) => onUpdateMetadata({ arranger: e.target.value })}
                 className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm"
@@ -233,7 +238,7 @@ export function StudioSidebar({
       )}
     </aside>
   );
-}
+});
 
 interface SliderControlProps {
   id: string;

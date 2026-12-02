@@ -30,7 +30,7 @@ export function WarningsDrawer({ open, warnings, onClose }: WarningsDrawerProps)
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-md h-full bg-[var(--bg-surface)] text-[var(--text-primary)] border-l border-[var(--border-hairline)] flex flex-col shadow-xl">
+      <div className="w-full max-w-md h-full bg-[var(--bg-surface)] text-[var(--text-primary)] border-l border-[var(--border-hairline)] flex flex-col shadow-xl overscroll-contain">
         <div className="px-5 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-5 h-5 text-[var(--status-warning)]" aria-hidden="true" />

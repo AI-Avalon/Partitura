@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as osmdPkg from 'opensheetmusicdisplay';
 import { Download, Eye, EyeOff, ZoomIn, ZoomOut } from 'lucide-react';
 import type { ArrangementResult, NoteRole, TechniqueType } from '../types/arrangement';
@@ -13,6 +13,7 @@ interface ScoreViewerProps {
   arrangement: ArrangementResult;
   currentMeasureIndex: number;
   isPlaying: boolean;
+  isVisible?: boolean;
   onRenderError: (message: string) => void;
 }
 
@@ -33,15 +34,17 @@ function getColorForMeasurePart(
   return ROLE_COLORS[role ?? 'harmony'];
 }
 
-export function ScoreViewer({
+export const ScoreViewer = memo(function ScoreViewer({
   arrangement,
   currentMeasureIndex,
   isPlaying,
+  isVisible = true,
   onRenderError,
 }: ScoreViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<InstanceType<NonNullable<typeof OSMDConstructor>> | null>(null);
   const lastWidthRef = useRef<number>(0);
+  const loadedXmlRef = useRef<string>('');
 
   const [selectedPartId, setSelectedPartId] = useState<string>('full');
   const [highlightIntent, setHighlightIntent] = useState<boolean>(true);
@@ -118,6 +121,7 @@ export function ScoreViewer({
       }
       const osmd = osmdRef.current;
       await osmd.load(xmlForDisplay);
+      loadedXmlRef.current = xmlForDisplay;
       osmd.Zoom = zoom;
       applyIntentColors(osmd);
       osmd.render();
@@ -144,6 +148,14 @@ export function ScoreViewer({
     void renderScore();
   }, [renderScore]);
 
+  useEffect(() => {
+    if (!isVisible) return;
+    const el = containerRef.current;
+    if (el && el.clientWidth > 0 && loadedXmlRef.current !== xmlForDisplay) {
+      void renderScore();
+    }
+  }, [isVisible, renderScore, xmlForDisplay]);
+
   // ResizeObserver with 200ms debounce and 12px threshold
   useEffect(() => {
     const el = containerRef.current;
@@ -152,7 +164,13 @@ export function ScoreViewer({
 
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width ?? 0;
-      if (w <= 0 || Math.abs(w - lastWidthRef.current) < 12) return;
+      if (w <= 0) return;
+      if (loadedXmlRef.current !== xmlForDisplay) {
+        lastWidthRef.current = w;
+        void renderScore();
+        return;
+      }
+      if (Math.abs(w - lastWidthRef.current) < 12) return;
       lastWidthRef.current = w;
       if (timer) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
@@ -171,7 +189,7 @@ export function ScoreViewer({
       if (timer) window.clearTimeout(timer);
       ro.disconnect();
     };
-  }, [zoom]);
+  }, [renderScore, xmlForDisplay, zoom]);
 
   // Sync OSMD cursor to playback measure
   useEffect(() => {
@@ -371,11 +389,15 @@ export function ScoreViewer({
       <div className="p-3 sm:p-6 flex-1">
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-sheet)] text-[#1C2331] shadow-sm p-2 sm:p-5 overflow-x-hidden">
           {isRendering && (
-            <div className="text-xs text-[#525C6E] pb-2">楽譜を組版・描画しています...</div>
+            <div role="status" aria-live="polite" className="text-xs text-[#525C6E] pb-2">
+              楽譜を組版・描画しています…
+            </div>
           )}
           <div ref={containerRef} data-testid="osmd-container" className="osmd-canvas" />
         </div>
       </div>
     </section>
   );
-}
+});
+
+export default ScoreViewer;

@@ -1,4 +1,4 @@
-import { Sequencer, WorkletSynthesizer } from 'spessasynth_lib';
+import type { Sequencer, WorkletSynthesizer } from 'spessasynth_lib';
 import { AppError, toAppErrorData, type AppErrorData } from '../types/errors';
 import type { ArrangementResult } from '../types/arrangement';
 import { buildPlaybackMidi, type PlaybackMidiBundle } from './buildPlaybackMidi';
@@ -139,10 +139,12 @@ export class PartituraAudioEngine {
         await this.ctx.resume().catch(() => undefined);
       }
 
+      const { Sequencer: SequencerCtor, WorkletSynthesizer: WorkletSynthCtor } = await import('spessasynth_lib');
+
       const workletUrl = new URL('audio/spessasynth_processor.min.js', document.baseURI).href;
       await this.ctx.audioWorklet.addModule(workletUrl);
 
-      this.synth = new WorkletSynthesizer(this.ctx, {
+      this.synth = new WorkletSynthCtor(this.ctx, {
         convolverMode: true,
         eventsEnabled: false,
       });
@@ -176,7 +178,7 @@ export class PartituraAudioEngine {
       await this.synth.soundBankManager.addSoundBank(stringsBuf.slice(0), 'partitura-strings');
       await this.synth.soundBankManager.addSoundBank(pianoBuf.slice(0), 'partitura-piano');
 
-      this.sequencer = new Sequencer(this.synth, { skipToFirstNoteOn: false });
+      this.sequencer = new SequencerCtor(this.synth, { skipToFirstNoteOn: false });
       this.sequencer.loopCount = 0;
       this.sequencer.eventHandler.addEvent('songEnded', 'partitura-end', () => {
         this.stopTickLoop();

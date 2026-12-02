@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   FileUp,
@@ -23,10 +23,11 @@ import type { SampleMidiEntry } from './data/sampleMidis';
 import { EmptyDropzone } from './components/EmptyDropzone';
 import { ErrorAlertPanel } from './components/ErrorAlertPanel';
 import { LicenseModal } from './components/LicenseModal';
-import { ScoreViewer } from './components/ScoreViewer';
 import { StudioSidebar } from './components/StudioSidebar';
 import { TransportBar } from './components/TransportBar';
 import { WarningsDrawer } from './components/WarningsDrawer';
+
+const ScoreViewer = lazy(() => import('./components/ScoreViewer'));
 
 type MobileTab = 'score' | 'settings' | 'mixer';
 
@@ -69,6 +70,7 @@ export function App() {
   const [licenseOpen, setLicenseOpen] = useState(false);
 
   const [params, setParams] = useState<ArrangeParams>(DEFAULT_PARAMS);
+  const paramsRef = useRef<ArrangeParams>(DEFAULT_PARAMS);
   const [arrangement, setArrangement] = useState<ArrangementResult | null>(null);
   const [mixer, setMixer] = useState<PartMixerState[]>([]);
   const [audioState, setAudioState] = useState<AudioEngineState>({
@@ -122,20 +124,22 @@ export function App() {
       loadedSourceRef.current = { bytes, fileName };
       setHasLoadedSource(true);
       const baseTitle = fileName.replace(/\.(mid|midi)$/i, '').replace(/_/g, ' ') || '無題の楽曲';
+      const cur = paramsRef.current;
       const nextParams: ArrangeParams = {
-        ...params,
+        ...cur,
         selectedTrackIds: undefined,
         metadata: {
           title: baseTitle,
           subtitle: '',
           composer: composerHint,
-          arranger: params.metadata.arranger || 'Partitura',
+          arranger: cur.metadata.arranger || 'Partitura',
         },
       };
+      paramsRef.current = nextParams;
       setParams(nextParams);
       await executeArrangement(bytes, fileName, nextParams);
     },
-    [executeArrangement, params],
+    [executeArrangement],
   );
 
   const handleFileChange = async (file: File) => {
@@ -155,31 +159,19 @@ export function App() {
     }
   };
 
-  const handleUpdateMetadata = (patch: Partial<ScoreMetadata>) => {
-    setParams((prev) => {
-      const nextMeta = { ...prev.metadata, ...patch };
-      setArrangement((arr) => (arr ? { ...arr, metadata: nextMeta } : arr));
-      return { ...prev, metadata: nextMeta };
-    });
-  };
-
-  const handleChangeEnsemble = (ensembleId: EnsembleId) => {
-    const nextParams: ArrangeParams = { ...params, ensembleId };
+  const handleUpdateMetadata = useCallback((patch: Partial<ScoreMetadata>) => {
+    const nextMeta = { ...paramsRef.current.metadata, ...patch };
+    const nextParams = { ...paramsRef.current, metadata: nextMeta };
+    paramsRef.current = nextParams;
     setParams(nextParams);
-    if (loadedSourceRef.current) {
-      void executeArrangement(
-        loadedSourceRef.current.bytes,
-        loadedSourceRef.current.fileName,
-        nextParams,
-      );
-    }
-  };
+    setArrangement((arr) => (arr ? { ...arr, metadata: nextMeta } : arr));
+  }, []);
 
-  const handleUpdateParams = (patch: Partial<ArrangeParams>) => {
-    const nextParams: ArrangeParams = { ...params, ...patch };
-    setParams(nextParams);
-    if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
-    sliderTimerRef.current = window.setTimeout(() => {
+  const handleChangeEnsemble = useCallback(
+    (ensembleId: EnsembleId) => {
+      const nextParams: ArrangeParams = { ...paramsRef.current, ensembleId };
+      paramsRef.current = nextParams;
+      setParams(nextParams);
       if (loadedSourceRef.current) {
         void executeArrangement(
           loadedSourceRef.current.bytes,
@@ -187,41 +179,75 @@ export function App() {
           nextParams,
         );
       }
-    }, 180);
-  };
+    },
+    [executeArrangement],
+  );
 
-  const handleToggleTrack = (trackIndex: number) => {
-    if (!arrangement) return;
-    const currentSelected = new Set(
-      arrangement.tracks.filter((t) => t.selected).map((t) => t.trackIndex),
-    );
-    if (currentSelected.has(trackIndex)) currentSelected.delete(trackIndex);
-    else currentSelected.add(trackIndex);
+  const handleUpdateParams = useCallback(
+    (patch: Partial<ArrangeParams>) => {
+      const nextParams: ArrangeParams = { ...paramsRef.current, ...patch };
+      paramsRef.current = nextParams;
+      setParams(nextParams);
+      if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
+      sliderTimerRef.current = window.setTimeout(() => {
+        if (loadedSourceRef.current) {
+          void executeArrangement(
+            loadedSourceRef.current.bytes,
+            loadedSourceRef.current.fileName,
+            paramsRef.current,
+          );
+        }
+      }, 180);
+    },
+    [executeArrangement],
+  );
 
-    const nextParams: ArrangeParams = {
-      ...params,
-      selectedTrackIds: [...currentSelected],
-    };
-    setParams(nextParams);
-    if (loadedSourceRef.current) {
-      void executeArrangement(
-        loadedSourceRef.current.bytes,
-        loadedSourceRef.current.fileName,
-        nextParams,
+  const handleToggleTrack = useCallback(
+    (trackIndex: number) => {
+      if (!arrangement) return;
+      const currentSelected = new Set(
+        arrangement.tracks.filter((t) => t.selected).map((t) => t.trackIndex),
       );
-    }
-  };
+      if (currentSelected.has(trackIndex)) currentSelected.delete(trackIndex);
+      else currentSelected.add(trackIndex);
 
-  const handleRearrangeNow = () => {
+      const nextParams: ArrangeParams = {
+        ...paramsRef.current,
+        selectedTrackIds: [...currentSelected],
+      };
+      paramsRef.current = nextParams;
+      setParams(nextParams);
+      if (loadedSourceRef.current) {
+        void executeArrangement(
+          loadedSourceRef.current.bytes,
+          loadedSourceRef.current.fileName,
+          nextParams,
+        );
+      }
+    },
+    [arrangement, executeArrangement],
+  );
+
+  const handleRearrangeNow = useCallback(() => {
     if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
     if (loadedSourceRef.current) {
       void executeArrangement(
         loadedSourceRef.current.bytes,
         loadedSourceRef.current.fileName,
-        params,
+        paramsRef.current,
       );
     }
-  };
+  }, [executeArrangement]);
+
+  const handleScoreRenderError = useCallback((msg: string) => {
+    setFatalError({
+      code: 'ERR_OSMD_RENDER',
+      severity: 'error',
+      title: '楽譜の描画中にエラーが発生しました',
+      message: msg,
+      suggestion: '別の編成やズーム率へ変更するか、再度読み込みをお試しください。',
+    });
+  }, []);
 
   const handlePlayPause = useCallback(() => {
     if (!audioRef.current) return;
@@ -277,6 +303,12 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:top-2 focus:left-2 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--accent-primary)] focus:text-white focus:text-xs"
+      >
+        メインコンテンツへ移動
+      </a>
       {/* Persistent hidden file input accessible from empty state, header, and error panel */}
       <input
         ref={fileInputRef}
@@ -397,7 +429,7 @@ export function App() {
 
       {/* Main Content */}
       {!arrangement ? (
-        <main className="flex-1 flex flex-col justify-center">
+        <main id="main-content" className="flex-1 flex flex-col justify-center">
           <EmptyDropzone
             onSelectFileClick={openFilePicker}
             onDropFile={(f) => void handleFileChange(f)}
@@ -422,21 +454,22 @@ export function App() {
             </div>
 
             {/* Main Score Viewer */}
-            <main className={`flex-1 min-w-0 flex flex-col ${mobileTab === 'score' ? 'flex' : 'hidden'} lg:flex`}>
-              <ScoreViewer
-                arrangement={arrangement}
-                currentMeasureIndex={audioState.currentMeasureIndex}
-                isPlaying={audioState.isPlaying}
-                onRenderError={(msg) =>
-                  setFatalError({
-                    code: 'ERR_OSMD_RENDER',
-                    severity: 'error',
-                    title: '楽譜の描画中にエラーが発生しました',
-                    message: msg,
-                    suggestion: '別の編成やズーム率へ変更するか、再度読み込みをお試しください。',
-                  })
+            <main id="main-content" className={`flex-1 min-w-0 flex flex-col ${mobileTab === 'score' ? 'flex' : 'hidden'} lg:flex`}>
+              <Suspense
+                fallback={
+                  <div role="status" aria-live="polite" className="p-6 text-sm text-[var(--text-secondary)]">
+                    楽譜ビューアを読み込んでいます…
+                  </div>
                 }
-              />
+              >
+                <ScoreViewer
+                  arrangement={arrangement}
+                  currentMeasureIndex={audioState.currentMeasureIndex}
+                  isPlaying={audioState.isPlaying}
+                  isVisible={mobileTab === 'score'}
+                  onRenderError={handleScoreRenderError}
+                />
+              </Suspense>
             </main>
           </div>
 
