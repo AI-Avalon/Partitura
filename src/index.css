@@ -3,6 +3,7 @@
 :root {
   --bg-canvas: #FAF7F0;
   --bg-surface: #F3EFE4;
+  --bg-card: #FFFFFF;
   --bg-sheet: #FFFDF9;
   --border-hairline: #DDD5C5;
   --text-primary: #1C2331;
@@ -13,13 +14,16 @@
   --status-success: #1F6E4A;
   --status-warning: #9A5B13;
   --status-warning-bg: #FEF6E6;
+  --status-warning-border: #E6C386;
   --status-error: #A62626;
   --status-error-bg: #FDF0F0;
+  --status-error-border: #E5A9A9;
 }
 
 .dark {
   --bg-canvas: #0F1724;
   --bg-surface: #162032;
+  --bg-card: #1C2940;
   --bg-sheet: #F8F5EC;
   --border-hairline: #27354D;
   --text-primary: #EDF2F7;
@@ -30,12 +34,24 @@
   --status-success: #48BB78;
   --status-warning: #F6AD55;
   --status-warning-bg: #2D2212;
+  --status-warning-border: #6E4B1F;
   --status-error: #FC8181;
   --status-error-bg: #2D1517;
+  --status-error-border: #7F2D32;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 html,
-body {
+body,
+#root {
+  width: 100%;
+  max-width: 100vw;
+  overflow-x: hidden;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "Noto Sans JP", "Meiryo", sans-serif;
@@ -52,10 +68,32 @@ h1, h2, h3, h4 {
   line-height: 1.55;
 }
 
+.font-serif-title {
+  font-family: "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", Georgia, serif;
+}
+
 .en-text {
   letter-spacing: 0;
 }
 
 .tabular-nums {
+  font-family: "JetBrains Mono", "Consolas", ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.osmd-canvas {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.osmd-canvas svg {
+  max-width: 100% !important;
+  height: auto !important;
+  display: block;
 }

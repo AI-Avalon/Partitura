@@ -8,7 +8,7 @@ test('Phase 0 app shell renders without console or layout errors', async ({ page
   });
 
   await page.goto('/');
-  await expect(page.getByText('Partitura')).toBeVisible();
+  await expect(page.getByText('Partitura', { exact: true })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
 
