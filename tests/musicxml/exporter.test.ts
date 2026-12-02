@@ -176,6 +176,28 @@ function installJsdomForOsmd() {
   if (!svgProto.createSVGPoint) {
     svgProto.createSVGPoint = () => ({ x: 0, y: 0, matrixTransform: () => ({ x: 0, y: 0 }) });
   }
+  const canvasProto = dom.window.HTMLCanvasElement.prototype as unknown as Record<string, unknown>;
+  canvasProto.getContext = () => ({
+    font: '',
+    measureText: (text: string) => ({
+      width: (text?.length ?? 1) * 7.5,
+      actualBoundingBoxAscent: 10,
+      actualBoundingBoxDescent: 3,
+    }),
+    save: () => {},
+    restore: () => {},
+    fillText: () => {},
+    strokeText: () => {},
+    beginPath: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    stroke: () => {},
+    fill: () => {},
+    clearRect: () => {},
+    fillRect: () => {},
+    scale: () => {},
+    translate: () => {},
+  });
   const container = dom.window.document.getElementById('osmd-box')!;
   Object.defineProperty(container, 'offsetWidth', { value: 1024, configurable: true });
   Object.defineProperty(container, 'clientWidth', { value: 1024, configurable: true });
