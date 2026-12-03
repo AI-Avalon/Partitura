@@ -1,30 +1,26 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  FileUp,
-  Moon,
-  Music4,
-  Scale,
-  Sun,
-} from 'lucide-react';
 import { toAppErrorData, type AppErrorData } from './types/errors';
 import type {
   ArrangeParams,
   ArrangementResult,
+  ChordOverride,
   EnsembleId,
   ScoreMetadata,
+  SectionOverride,
 } from './types/arrangement';
-import { runArrangementInWorker } from './engine/worker/arrangerClient';
+import { ArrangementCancelledError, runArrangementInWorker } from './engine/worker/arrangerClient';
 import { buildMusicXml } from './export/musicxml/builder';
 import { buildMxl } from './export/musicxml/mxl';
 import { exportArrangementToMidi } from './export/midi/exportMidi';
 import { PartituraAudioEngine, type AudioEngineState, type PartMixerState } from './audio/AudioEngine';
 import type { SampleMidiEntry } from './data/sampleMidis';
+import { ChordInspectorBar } from './components/ChordInspectorBar';
 import { EmptyDropzone } from './components/EmptyDropzone';
 import { ErrorAlertPanel } from './components/ErrorAlertPanel';
 import { LicenseModal } from './components/LicenseModal';
+import { SectionTimeline } from './components/SectionTimeline';
 import { StudioSidebar } from './components/StudioSidebar';
-import { TransportBar } from './components/TransportBar';
+import { TopTransportHeader } from './components/TopTransportHeader';
 import { WarningsDrawer } from './components/WarningsDrawer';
 
 const ScoreViewer = lazy(() => import('./components/ScoreViewer'));
@@ -34,10 +30,14 @@ type MobileTab = 'score' | 'settings' | 'mixer';
 const DEFAULT_PARAMS: ArrangeParams = {
   ensembleId: 'string_quartet',
   melodyRotation: 0.65,
+  melodyRotationEnabled: true,
   countermelodyDensity: 0.6,
   pizzUsage: 0.35,
   difficulty: 0.6,
+  doubleStopDensity: 'subtle',
   tempoMultiplier: 1.0,
+  transposeSemitones: 0,
+  enableCelloTenorClef: true,
   metadata: {
     title: '',
     subtitle: '',
@@ -60,14 +60,20 @@ export function App() {
   const audioRef = useRef<PartituraAudioEngine | null>(null);
   const loadedSourceRef = useRef<{ bytes: Uint8Array; fileName: string } | null>(null);
   const sliderTimerRef = useRef<number | null>(null);
+  const undoStackRef = useRef<ArrangeParams[]>([]);
+  const redoStackRef = useRef<ArrangeParams[]>([]);
 
   const [darkMode, setDarkMode] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('score');
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [isBusy, setIsBusy] = useState(false);
   const [hasLoadedSource, setHasLoadedSource] = useState(false);
   const [fatalError, setFatalError] = useState<AppErrorData | null>(null);
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [licenseOpen, setLicenseOpen] = useState(false);
+  const [highlightIntent, setHighlightIntent] = useState(true);
+  const [inspectedMeasureIdx, setInspectedMeasureIdx] = useState(0);
+  const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 });
 
   const [params, setParams] = useState<ArrangeParams>(DEFAULT_PARAMS);
   const paramsRef = useRef<ArrangeParams>(DEFAULT_PARAMS);
@@ -79,6 +85,11 @@ export function App() {
     currentTime: 0,
     duration: 0,
     currentMeasureIndex: 0,
+    currentBeat: 1,
+    playbackRate: 1.0,
+    loopEnabled: false,
+    loopStartMeasure: 0,
+    loopEndMeasure: 0,
     compareMode: 'strings',
     reverbEnabled: true,
     soundFontLoaded: false,
@@ -101,6 +112,13 @@ export function App() {
     };
   }, []);
 
+  const syncHistoryCounts = useCallback(() => {
+    setHistoryCounts({
+      undo: undoStackRef.current.length,
+      redo: redoStackRef.current.length,
+    });
+  }, []);
+
   const executeArrangement = useCallback(
     async (bytes: Uint8Array, fileName: string, nextParams: ArrangeParams) => {
       setIsBusy(true);
@@ -108,9 +126,13 @@ export function App() {
       try {
         const res = await runArrangementInWorker(bytes, fileName, nextParams);
         setArrangement(res);
+        setInspectedMeasureIdx((prev) => Math.min(prev, Math.max(0, res.measures.length - 1)));
         audioRef.current?.loadArrangement(res);
         setMixer(audioRef.current?.getPartMixer() ?? []);
       } catch (err) {
+        if (err instanceof ArrangementCancelledError) {
+          return;
+        }
         setFatalError(toAppErrorData(err, 'ERR_CORRUPT_SMF'));
       } finally {
         setIsBusy(false);
@@ -119,14 +141,53 @@ export function App() {
     [],
   );
 
+  const commitParams = useCallback(
+    (nextParams: ArrangeParams, immediate = false, recordHistory = true) => {
+      if (recordHistory) {
+        undoStackRef.current = [...undoStackRef.current.slice(-29), paramsRef.current];
+        redoStackRef.current = [];
+        syncHistoryCounts();
+      }
+      paramsRef.current = nextParams;
+      setParams(nextParams);
+
+      if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
+      const runNow = () => {
+        if (loadedSourceRef.current) {
+          void executeArrangement(
+            loadedSourceRef.current.bytes,
+            loadedSourceRef.current.fileName,
+            paramsRef.current,
+          );
+        }
+      };
+
+      if (immediate) {
+        runNow();
+      } else {
+        sliderTimerRef.current = window.setTimeout(runNow, 180);
+      }
+    },
+    [executeArrangement, syncHistoryCounts],
+  );
+
   const handleLoadMidiBytes = useCallback(
     async (bytes: Uint8Array, fileName: string, composerHint = 'Original MIDI') => {
       loadedSourceRef.current = { bytes, fileName };
       setHasLoadedSource(true);
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      syncHistoryCounts();
+      setInspectedMeasureIdx(0);
+      audioRef.current?.preloadSoundFonts();
+
       const baseTitle = fileName.replace(/\.(mid|midi)$/i, '').replace(/_/g, ' ') || '無題の楽曲';
       const cur = paramsRef.current;
       const nextParams: ArrangeParams = {
         ...cur,
+        transposeSemitones: 0,
+        sectionOverrides: undefined,
+        chordOverrides: undefined,
         selectedTrackIds: undefined,
         metadata: {
           title: baseTitle,
@@ -139,7 +200,7 @@ export function App() {
       setParams(nextParams);
       await executeArrangement(bytes, fileName, nextParams);
     },
-    [executeArrangement],
+    [executeArrangement, syncHistoryCounts],
   );
 
   const handleFileChange = async (file: File) => {
@@ -164,42 +225,28 @@ export function App() {
     const nextParams = { ...paramsRef.current, metadata: nextMeta };
     paramsRef.current = nextParams;
     setParams(nextParams);
-    setArrangement((arr) => (arr ? { ...arr, metadata: nextMeta } : arr));
+    setArrangement((arr) => (arr ? { ...arr, metadata: nextMeta, musicXml: undefined } : arr));
   }, []);
 
   const handleChangeEnsemble = useCallback(
     (ensembleId: EnsembleId) => {
-      const nextParams: ArrangeParams = { ...paramsRef.current, ensembleId };
-      paramsRef.current = nextParams;
-      setParams(nextParams);
-      if (loadedSourceRef.current) {
-        void executeArrangement(
-          loadedSourceRef.current.bytes,
-          loadedSourceRef.current.fileName,
-          nextParams,
-        );
-      }
+      const nextParams: ArrangeParams = {
+        ...paramsRef.current,
+        ensembleId,
+        rotationTargetPartIds: undefined,
+        sectionOverrides: undefined,
+      };
+      commitParams(nextParams, true);
     },
-    [executeArrangement],
+    [commitParams],
   );
 
   const handleUpdateParams = useCallback(
-    (patch: Partial<ArrangeParams>) => {
+    (patch: Partial<ArrangeParams>, immediate = false) => {
       const nextParams: ArrangeParams = { ...paramsRef.current, ...patch };
-      paramsRef.current = nextParams;
-      setParams(nextParams);
-      if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
-      sliderTimerRef.current = window.setTimeout(() => {
-        if (loadedSourceRef.current) {
-          void executeArrangement(
-            loadedSourceRef.current.bytes,
-            loadedSourceRef.current.fileName,
-            paramsRef.current,
-          );
-        }
-      }, 180);
+      commitParams(nextParams, immediate);
     },
-    [executeArrangement],
+    [commitParams],
   );
 
   const handleToggleTrack = useCallback(
@@ -215,18 +262,87 @@ export function App() {
         ...paramsRef.current,
         selectedTrackIds: [...currentSelected],
       };
-      paramsRef.current = nextParams;
-      setParams(nextParams);
-      if (loadedSourceRef.current) {
-        void executeArrangement(
-          loadedSourceRef.current.bytes,
-          loadedSourceRef.current.fileName,
-          nextParams,
-        );
+      commitParams(nextParams, true);
+    },
+    [arrangement, commitParams],
+  );
+
+  const handleUpdateSectionOverride = useCallback(
+    (sectionIndex: number, patch: SectionOverride | null) => {
+      const prevMap = { ...(paramsRef.current.sectionOverrides ?? {}) };
+      if (patch === null) {
+        delete prevMap[sectionIndex];
+      } else {
+        prevMap[sectionIndex] = patch;
+      }
+      const nextParams: ArrangeParams = {
+        ...paramsRef.current,
+        sectionOverrides: Object.keys(prevMap).length > 0 ? prevMap : undefined,
+      };
+      commitParams(nextParams, true);
+    },
+    [commitParams],
+  );
+
+  const handleOverrideChord = useCallback(
+    (measureIndex: number, chord: ChordOverride | null) => {
+      const prevMap = { ...(paramsRef.current.chordOverrides ?? {}) };
+      if (chord === null) {
+        delete prevMap[measureIndex];
+      } else {
+        prevMap[measureIndex] = chord;
+      }
+      const nextParams: ArrangeParams = {
+        ...paramsRef.current,
+        chordOverrides: Object.keys(prevMap).length > 0 ? prevMap : undefined,
+      };
+      commitParams(nextParams, true);
+    },
+    [commitParams],
+  );
+
+  const handleTransposeDelta = useCallback(
+    (delta: number) => {
+      const cur = paramsRef.current.transposeSemitones ?? 0;
+      const next = Math.max(-12, Math.min(12, cur + delta));
+      if (next !== cur) {
+        handleUpdateParams({ transposeSemitones: next }, true);
       }
     },
-    [arrangement, executeArrangement],
+    [handleUpdateParams],
   );
+
+  const handleApplyOptimalKey = useCallback(() => {
+    const rec = arrangement?.keyRecommendations[0];
+    if (!rec) return;
+    handleUpdateParams({ transposeSemitones: rec.semitones }, true);
+  }, [arrangement, handleUpdateParams]);
+
+  const handleToggleMelodyRotation = useCallback(() => {
+    const cur =
+      paramsRef.current.melodyRotationEnabled !== undefined
+        ? paramsRef.current.melodyRotationEnabled
+        : paramsRef.current.melodyRotation > 0.05;
+    handleUpdateParams({ melodyRotationEnabled: !cur }, true);
+  }, [handleUpdateParams]);
+
+  const handleUndo = useCallback(() => {
+    if (undoStackRef.current.length === 0) return;
+    const prev = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    redoStackRef.current = [...redoStackRef.current, paramsRef.current];
+    syncHistoryCounts();
+    commitParams(prev, true, false);
+  }, [commitParams, syncHistoryCounts]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    const next = redoStackRef.current[redoStackRef.current.length - 1];
+    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    undoStackRef.current = [...undoStackRef.current, paramsRef.current];
+    syncHistoryCounts();
+    commitParams(next, true, false);
+  }, [commitParams, syncHistoryCounts]);
 
   const handleRearrangeNow = useCallback(() => {
     if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
@@ -258,29 +374,81 @@ export function App() {
     }
   }, [audioState.isPlaying]);
 
-  // Global Space shortcut for play/pause when not typing
+  const handleSkipStart = useCallback(() => {
+    audioRef.current?.seekToMeasure(0, 0);
+    setInspectedMeasureIdx(0);
+  }, []);
+
+  const handleToggleLoop = useCallback(() => {
+    if (!audioRef.current || !arrangement) return;
+    const endM = Math.max(0, arrangement.measures.length - 1);
+    audioRef.current.setLoop(!audioState.loopEnabled, 0, endM);
+  }, [arrangement, audioState.loopEnabled]);
+
+  // Global keyboard shortcuts (Space, R, L, Left/Right Arrows, Ctrl/Cmd+Z)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || !arrangement) return;
+      if (!arrangement) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
-      e.preventDefault();
-      handlePlayPause();
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handlePlayPause();
+      } else if (e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        handleSkipStart();
+      } else if (e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        handleToggleLoop();
+      } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        const prev = Math.max(0, (audioState.isPlaying ? audioState.currentMeasureIndex : inspectedMeasureIdx) - 1);
+        setInspectedMeasureIdx(prev);
+        audioRef.current?.seekToMeasure(prev, 0);
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        const next = Math.min(
+          arrangement.measures.length - 1,
+          (audioState.isPlaying ? audioState.currentMeasureIndex : inspectedMeasureIdx) + 1,
+        );
+        setInspectedMeasureIdx(next);
+        audioRef.current?.seekToMeasure(next, 0);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [arrangement, handlePlayPause]);
+  }, [
+    arrangement,
+    audioState.currentMeasureIndex,
+    audioState.isPlaying,
+    handlePlayPause,
+    handleRedo,
+    handleSkipStart,
+    handleToggleLoop,
+    handleUndo,
+    inspectedMeasureIdx,
+  ]);
 
   const handleDownloadMusicXml = () => {
     if (!arrangement) return;
-    const xml = buildMusicXml(arrangement);
+    const xml = arrangement.musicXml ?? buildMusicXml(arrangement);
     const safeName = (arrangement.metadata.title || 'partitura').replace(/[\\/:*?"<>|]/g, '_');
-    downloadBlob(new Blob([xml], { type: 'application/vnd.recordare.musicxml+xml;charset=utf-8' }), `${safeName}.musicxml`);
+    downloadBlob(
+      new Blob([xml], { type: 'application/vnd.recordare.musicxml+xml;charset=utf-8' }),
+      `${safeName}.musicxml`,
+    );
   };
 
   const handleDownloadMxl = () => {
     if (!arrangement) return;
-    const xml = buildMusicXml(arrangement);
+    const xml = arrangement.musicXml ?? buildMusicXml(arrangement);
     const mxl = buildMxl(xml);
     const safeName = (arrangement.metadata.title || 'partitura').replace(/[\\/:*?"<>|]/g, '_');
     const copy = new Uint8Array(mxl.byteLength);
@@ -301,15 +469,17 @@ export function App() {
     fileInputRef.current?.click();
   };
 
+  const activeInspectedMeasure = audioState.isPlaying ? audioState.currentMeasureIndex : inspectedMeasureIdx;
+
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:top-2 focus:left-2 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--accent-primary)] focus:text-white focus:text-xs"
+        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:top-2 focus:left-2 focus:px-4 focus:py-2 focus:rounded-md focus:bg-[var(--accent-primary)] focus:text-white focus:text-xs"
       >
         メインコンテンツへ移動
       </a>
-      {/* Persistent hidden file input accessible from empty state, header, and error panel */}
+
       <input
         ref={fileInputRef}
         type="file"
@@ -324,65 +494,47 @@ export function App() {
         }}
       />
 
-      {/* Top Studio Header */}
-      <header className="h-14 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[var(--accent-primary)] text-white flex items-center justify-center shrink-0">
-            <Music4 className="w-4 h-4" aria-hidden="true" />
-          </div>
-          <span className="font-semibold text-sm sm:text-lg tracking-wide en-text shrink-0">Partitura</span>
-          {arrangement && (
-            <span className="hidden md:inline text-xs text-[var(--text-secondary)] truncate">
-              — {arrangement.metadata.title || '無題の楽曲'}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-          {arrangement && (
-            <button
-              type="button"
-              data-testid="warnings-badge"
-              onClick={() => setWarningsOpen(true)}
-              className="min-h-[44px] px-2 sm:px-3 py-1.5 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning)] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span className="hidden sm:inline">自動補正 </span>
-              <span className="tabular-nums">{arrangement.warnings.length}件</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            data-testid="header-upload-button"
-            onClick={openFilePicker}
-            className="min-h-[44px] px-2.5 sm:px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap hover:border-[var(--accent-primary)] cursor-pointer"
-          >
-            <FileUp className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">別MIDI読込</span>
-            <span className="sm:hidden">読込</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setDarkMode((d) => !d)}
-            aria-label={darkMode ? 'ライトモードへ切替' : 'ダークモードへ切替'}
-            className="min-w-[44px] min-h-[44px] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] inline-flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            {darkMode ? <Sun className="w-4 h-4" aria-hidden="true" /> : <Moon className="w-4 h-4" aria-hidden="true" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setLicenseOpen(true)}
-            aria-label="ライセンス情報を開く"
-            className="min-w-[44px] min-h-[44px] px-2 sm:px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-xs inline-flex items-center justify-center gap-1 shrink-0 cursor-pointer"
-          >
-            <Scale className="w-4 h-4" aria-hidden="true" />
-            <span className="hidden md:inline">ライセンス</span>
-          </button>
-        </div>
-      </header>
+      {/* Sticky Top Header & Persistent Studio Transport Bar */}
+      <TopTransportHeader
+        arrangement={arrangement}
+        params={params}
+        audioState={audioState}
+        mixer={mixer}
+        darkMode={darkMode}
+        inspectorOpen={inspectorOpen}
+        canUndo={historyCounts.undo > 0}
+        canRedo={historyCounts.redo > 0}
+        mobileMixerOpen={mobileTab === 'mixer'}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onToggleInspector={() => setInspectorOpen((o) => !o)}
+        onOpenUpload={openFilePicker}
+        onOpenWarnings={() => setWarningsOpen(true)}
+        onOpenLicenses={() => setLicenseOpen(true)}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onPlayPause={handlePlayPause}
+        onStop={() => audioRef.current?.stop()}
+        onSkipStart={handleSkipStart}
+        onToggleLoop={handleToggleLoop}
+        onSeek={(sec) => audioRef.current?.seekSeconds(sec)}
+        onSetPlaybackRate={(rate) => audioRef.current?.setPlaybackRate(rate)}
+        onChangeCompareMode={(mode) => audioRef.current?.setCompareMode(mode)}
+        onToggleReverb={() => audioRef.current?.setReverbEnabled(!audioState.reverbEnabled)}
+        onUpdateMixer={(idx, patch) => {
+          audioRef.current?.setPartMixer(idx, patch);
+          setMixer(audioRef.current?.getPartMixer() ?? []);
+        }}
+        onRetryAudio={() => void audioRef.current?.initialize()}
+        onLoadCustomSf={(f) => {
+          void f.arrayBuffer().then((ab) => audioRef.current?.loadCustomSoundFont(ab, f.name));
+        }}
+        onTransposeDelta={handleTransposeDelta}
+        onApplyOptimalKey={handleApplyOptimalKey}
+        onToggleMelodyRotation={handleToggleMelodyRotation}
+        onDownloadMusicXml={handleDownloadMusicXml}
+        onDownloadMxl={handleDownloadMxl}
+        onDownloadMidi={handleDownloadMidi}
+      />
 
       {/* Fatal Error Banner */}
       {fatalError && (
@@ -427,7 +579,7 @@ export function App() {
         </nav>
       )}
 
-      {/* Main Content */}
+      {/* Main Workspace */}
       {!arrangement ? (
         <main id="main-content" className="flex-1 flex flex-col justify-center">
           <EmptyDropzone
@@ -438,78 +590,72 @@ export function App() {
           />
         </main>
       ) : (
-        <div className="flex-1 flex flex-col min-h-0">
-          <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-            <div className={`${mobileTab === 'settings' ? 'block' : 'hidden'} lg:block lg:h-full overflow-y-auto`}>
-              <StudioSidebar
-                params={params}
-                tracks={arrangement.tracks}
-                isBusy={isBusy}
-                onUpdateMetadata={handleUpdateMetadata}
-                onChangeEnsemble={handleChangeEnsemble}
-                onUpdateParams={handleUpdateParams}
-                onToggleTrack={handleToggleTrack}
-                onRearrange={handleRearrangeNow}
-              />
-            </div>
-
-            {/* Main Score Viewer */}
-            <main id="main-content" className={`flex-1 min-w-0 flex flex-col ${mobileTab === 'score' ? 'flex' : 'hidden'} lg:flex`}>
-              <Suspense
-                fallback={
-                  <div role="status" aria-live="polite" className="p-6 text-sm text-[var(--text-secondary)]">
-                    楽譜ビューアを読み込んでいます…
-                  </div>
-                }
-              >
-                <ScoreViewer
-                  arrangement={arrangement}
-                  currentMeasureIndex={audioState.currentMeasureIndex}
-                  isPlaying={audioState.isPlaying}
-                  isVisible={mobileTab === 'score'}
-                  onRenderError={handleScoreRenderError}
-                />
-              </Suspense>
-            </main>
-          </div>
-
-          {/* Single Unified TransportBar (also serves as full Mixer/Export pane on Mobile 'mixer' tab) */}
-          <div
-            className={
-              mobileTab === 'mixer'
-                ? 'flex-1 overflow-y-auto lg:flex-none lg:overflow-visible shrink-0'
-                : mobileTab === 'settings'
-                  ? 'hidden lg:block shrink-0'
-                  : 'shrink-0'
-            }
-          >
-            <TransportBar
+        <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+          {/* Collapsible Inspector Sidebar */}
+          <div className={`${mobileTab === 'settings' ? 'block' : 'hidden'} ${inspectorOpen ? 'lg:block' : 'lg:hidden'}`}>
+            <StudioSidebar
+              params={params}
               arrangement={arrangement}
-              audioState={audioState}
-              mixer={mixer}
-              onPlayPause={handlePlayPause}
-              onStop={() => audioRef.current?.stop()}
-              onSeek={(sec) => audioRef.current?.seekSeconds(sec)}
-              onChangeCompareMode={(mode) => audioRef.current?.setCompareMode(mode)}
-              onToggleReverb={() => audioRef.current?.setReverbEnabled(!audioState.reverbEnabled)}
-              onUpdateMixer={(idx, patch) => {
-                audioRef.current?.setPartMixer(idx, patch);
-                setMixer(audioRef.current?.getPartMixer() ?? []);
-              }}
-              onRetryAudio={() => void audioRef.current?.initialize()}
-              onLoadCustomSf={(f) => {
-                void f.arrayBuffer().then((ab) => audioRef.current?.loadCustomSoundFont(ab, f.name));
-              }}
-              onDownloadMusicXml={handleDownloadMusicXml}
-              onDownloadMxl={handleDownloadMxl}
-              onDownloadMidi={handleDownloadMidi}
-              mobileMixerOnly={mobileTab === 'mixer'}
+              tracks={arrangement.tracks}
+              isBusy={isBusy}
+              onUpdateMetadata={handleUpdateMetadata}
+              onChangeEnsemble={handleChangeEnsemble}
+              onUpdateParams={handleUpdateParams}
+              onToggleTrack={handleToggleTrack}
+              onRearrange={handleRearrangeNow}
             />
           </div>
+
+          {/* Wide Score & Timeline Workspace */}
+          <main
+            id="main-content"
+            className={`flex-1 min-w-0 flex flex-col ${mobileTab === 'score' ? 'flex' : 'hidden'} lg:flex`}
+          >
+            <SectionTimeline
+              arrangement={arrangement}
+              currentMeasureIndex={audioState.currentMeasureIndex}
+              sectionOverrides={params.sectionOverrides ?? {}}
+              onJumpToSection={(mi) => {
+                setInspectedMeasureIdx(mi);
+                audioRef.current?.seekToMeasure(mi, 0);
+              }}
+              onUpdateSectionOverride={handleUpdateSectionOverride}
+            />
+
+            <ChordInspectorBar
+              arrangement={arrangement}
+              measureIndex={activeInspectedMeasure}
+              highlightIntent={highlightIntent}
+              hasChordOverride={Boolean(params.chordOverrides?.[activeInspectedMeasure])}
+              onSelectMeasure={(mi) => setInspectedMeasureIdx(mi)}
+              onOverrideChord={handleOverrideChord}
+            />
+
+            <Suspense
+              fallback={
+                <div role="status" aria-live="polite" className="p-6 text-sm text-[var(--text-secondary)]">
+                  楽譜ビューアを読み込んでいます…
+                </div>
+              }
+            >
+              <ScoreViewer
+                arrangement={arrangement}
+                currentTime={audioState.currentTime}
+                currentMeasureIndex={audioState.currentMeasureIndex}
+                inspectedMeasureIndex={inspectedMeasureIdx}
+                isPlaying={audioState.isPlaying}
+                isVisible={mobileTab === 'score'}
+                highlightIntent={highlightIntent}
+                onToggleHighlightIntent={() => setHighlightIntent((v) => !v)}
+                onSelectMeasure={(mi) => setInspectedMeasureIdx(mi)}
+                onSeekMeasure={(mi, frac) => audioRef.current?.seekToMeasure(mi, frac)}
+                onRenderError={handleScoreRenderError}
+              />
+            </Suspense>
+          </main>
         </div>
       )}
 
-      {/* Compact License Footer */}
       <footer className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2 text-[11px] text-[var(--text-secondary)] flex flex-wrap items-center justify-between gap-2">
         <span>
           Partitura — 完全クライアント完結型クラシック弦楽自動編曲スタジオ

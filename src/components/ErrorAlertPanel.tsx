@@ -1,6 +1,15 @@
 import { useState } from 'react';
-import { AlertCircle, Check, ChevronDown, ChevronUp, Copy, FileUp, RefreshCw, X } from 'lucide-react';
 import type { AppErrorData } from '../types/errors';
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CloseIcon,
+  CopyIcon,
+  RefreshIcon,
+  UploadIcon,
+  WarningIcon,
+} from './icons';
 
 interface ErrorAlertPanelProps {
   error: AppErrorData;
@@ -41,11 +50,11 @@ export function ErrorAlertPanel({
     <div
       role="alert"
       data-testid="fatal-error-panel"
-      className="rounded-xl border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-4 sm:p-5 space-y-3 shadow-sm"
+      className="rounded-lg border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-4 sm:p-5 space-y-3"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-start gap-3">
-          <AlertCircle className="w-5 h-5 text-[var(--status-error)] shrink-0 mt-1" aria-hidden="true" />
+          <WarningIcon className="w-5 h-5 text-[var(--status-error)] shrink-0 mt-1" />
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-[var(--status-error)]">{error.title}</h2>
@@ -65,9 +74,9 @@ export function ErrorAlertPanel({
             type="button"
             onClick={onDismiss}
             aria-label="エラー表示を閉じる"
-            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer"
+            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-md hover:bg-black/5 cursor-pointer"
           >
-            <X className="w-4 h-4" aria-hidden="true" />
+            <CloseIcon className="w-4 h-4" />
           </button>
         )}
       </div>
@@ -76,27 +85,27 @@ export function ErrorAlertPanel({
         <button
           type="button"
           onClick={onSelectOtherFile}
-          className="min-h-[44px] px-4 py-2 rounded-lg bg-[var(--accent-primary)] text-white text-sm font-medium inline-flex items-center gap-2 hover:bg-[var(--accent-primary-hover)] cursor-pointer"
+          className="min-h-[44px] px-4 py-2 rounded-md bg-[var(--accent-primary)] text-white text-sm font-medium inline-flex items-center gap-2 hover:bg-[var(--accent-primary-hover)] cursor-pointer"
         >
-          <FileUp className="w-4 h-4" aria-hidden="true" />
+          <UploadIcon className="w-4 h-4" />
           別のMIDIファイルを選択
         </button>
         {onRetry && (
           <button
             type="button"
             onClick={onRetry}
-            className="min-h-[44px] px-3.5 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm font-medium inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
+            className="min-h-[44px] px-3.5 py-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm font-medium inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
           >
-            <RefreshCw className="w-4 h-4" aria-hidden="true" />
+            <RefreshIcon className="w-4 h-4" />
             再試行
           </button>
         )}
         <button
           type="button"
           onClick={handleCopy}
-          className="min-h-[44px] px-3.5 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
+          className="min-h-[44px] px-3.5 py-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] text-sm inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
         >
-          {copied ? <Check className="w-4 h-4 text-[var(--status-success)]" aria-hidden="true" /> : <Copy className="w-4 h-4" aria-hidden="true" />}
+          {copied ? <CheckIcon className="w-4 h-4 text-[var(--status-success)]" /> : <CopyIcon className="w-4 h-4" />}
           {copied ? '診断ログをコピー済み' : '診断ログをコピー'}
         </button>
         {error.details && (
@@ -104,16 +113,16 @@ export function ErrorAlertPanel({
             type="button"
             onClick={() => setShowDetails((s) => !s)}
             aria-expanded={showDetails}
-            className="min-h-[44px] px-3 py-2 rounded-lg text-xs text-[var(--text-secondary)] inline-flex items-center gap-1 hover:underline cursor-pointer"
+            className="min-h-[44px] px-3 py-2 rounded-md text-xs text-[var(--text-secondary)] inline-flex items-center gap-1 hover:underline cursor-pointer"
           >
-            {showDetails ? <ChevronUp className="w-4 h-4" aria-hidden="true" /> : <ChevronDown className="w-4 h-4" aria-hidden="true" />}
+            {showDetails ? <ChevronUpIcon className="w-4 h-4" /> : <ChevronDownIcon className="w-4 h-4" />}
             詳細情報
           </button>
         )}
       </div>
 
       {showDetails && error.details && (
-        <pre className="text-xs p-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] overflow-x-auto en-text tabular-nums">
+        <pre className="text-xs p-3 rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] overflow-x-auto en-text tabular-nums">
           {error.details}
         </pre>
       )}
