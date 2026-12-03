@@ -295,4 +295,135 @@ describe('Layer 1: Musicology & Playability across all midi_data + 6 synthetic x
     );
     expect(parsed.tracks.length).toBe(4);
   });
+
+  it('preserves octave leaps across entire phrases without single-note wraparounds', () => {
+    const q = 480;
+    // Phrase with octave leaps starting below Violin G3 (C3=48 -> C4=60 -> G3=55 -> G4=67 -> E4=64 -> E5=76)
+    const melPitches = [48, 60, 55, 67, 64, 76, 62, 74];
+    const midi = buildSyntheticMidi({
+      tracks: [
+        {
+          name: 'Melody',
+          notes: melPitches.map((p, i) => ({ tick: i * q, duration: q, pitch: p, velocity: 90 })),
+        },
+        {
+          name: 'Bass',
+          notes: [
+            { tick: 0, duration: 4 * q, pitch: 36, velocity: 75 },
+            { tick: 4 * q, duration: 4 * q, pitch: 43, velocity: 75 },
+          ],
+        },
+      ],
+    });
+    const norm = ingestAndNormalizeMidi(midi, { fileName: 'octave-phrase.mid' });
+    const res = arrangeScore(norm, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0,
+      melodyRotationEnabled: false,
+      countermelodyDensity: 0.2,
+      pizzUsage: 0.1,
+      difficulty: 0.6,
+      tempoMultiplier: 1.0,
+      metadata: { title: 'Octave Phrase', subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+
+    const vn1Mel = res.parts[0].notes.filter((n) => n.role === 'melody');
+    expect(vn1Mel.length).toBe(melPitches.length);
+    for (let i = 1; i < vn1Mel.length; i++) {
+      expect(vn1Mel[i].pitch - vn1Mel[i - 1].pitch).toBe(melPitches[i] - melPitches[i - 1]);
+    }
+    for (const n of vn1Mel) {
+      expect(n.pitch).toBeGreaterThanOrEqual(55);
+      expect(n.pitch).toBeLessThanOrEqual(93);
+    }
+  });
+
+  it('computes string-resonant optimal key recommendations and transposes coherently', () => {
+    const q = 480;
+    // Db Major (5 flats) melody + bass
+    const midi = buildSyntheticMidi({
+      keySigs: [{ tick: 0, sf: -5, mi: 0 }],
+      tracks: [
+        {
+          name: 'RH',
+          notes: [61, 65, 68, 73, 70, 68, 65, 61].map((p, i) => ({ tick: i * q, duration: q, pitch: p, velocity: 85 })),
+        },
+        {
+          name: 'LH',
+          notes: [49, 44, 49, 44].map((p, i) => ({ tick: i * 2 * q, duration: 2 * q, pitch: p, velocity: 75 })),
+        },
+      ],
+    });
+    const norm = ingestAndNormalizeMidi(midi, { fileName: 'db-major.mid' });
+    const baseRes = arrangeScore(norm, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0.5,
+      countermelodyDensity: 0.4,
+      pizzUsage: 0.2,
+      difficulty: 0.6,
+      tempoMultiplier: 1.0,
+      metadata: { title: 'Db Test', subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+
+    expect(baseRes.keyRecommendations.length).toBeGreaterThanOrEqual(3);
+    // +1 semitone -> D Major (2 sharps) is a prime string recommendation from Db Major
+    expect(baseRes.keyRecommendations.some((r) => r.fifths === 2 || r.fifths === 1)).toBe(true);
+
+    const transposed = arrangeScore(norm, {
+      ...baseRes.params,
+      transposeSemitones: 1,
+    });
+    expect(transposed.effectiveKey.fifths).toBe(2); // D Major
+    expect(transposed.measures[0].fifths).toBe(2);
+  });
+
+  it('honors melodyRotationEnabled=false, sectionOverrides, chordOverrides, and doubleStopDensity', () => {
+    const fx = allFixtures[0];
+    const norm = ingestAndNormalizeMidi(fx.bytes, { fileName: fx.fileName });
+
+    // Rotation OFF locks melody to P1
+    const noRot = arrangeScore(norm, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0.9,
+      melodyRotationEnabled: false,
+      countermelodyDensity: 0.6,
+      pizzUsage: 0.3,
+      difficulty: 0.7,
+      doubleStopDensity: 'none',
+      tempoMultiplier: 1.0,
+      metadata: { title: 'NoRot', subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+    expect(noRot.parts[0].notes.some((n) => n.role === 'melody')).toBe(true);
+    expect(noRot.parts.slice(1).every((p) => p.notes.every((n) => n.role !== 'melody'))).toBe(true);
+    expect(noRot.parts.every((p) => p.notes.every((n) => n.doubleStopPitch === undefined))).toBe(true);
+
+    // Section override assigns Viola (P3) solo in section 0 & chord override sets m.0 to G7
+    const overridden = arrangeScore(norm, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0.5,
+      melodyRotationEnabled: true,
+      countermelodyDensity: 0.5,
+      pizzUsage: 0.3,
+      difficulty: 0.85,
+      doubleStopDensity: 'rich',
+      tempoMultiplier: 1.0,
+      sectionOverrides: {
+        0: { melodyPartId: 'P3', textureMode: 'arpeggio', doubleStopDensity: 'rich' },
+      },
+      chordOverrides: {
+        0: { symbol: 'G7', rootPc: 7, bassPc: 7, pcs: [7, 11, 2, 5] },
+      },
+      metadata: { title: 'Override', subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+    expect(overridden.measures[0].chordSymbol).toBe('G7');
+    expect(overridden.sections[0].melodyPartId).toBe('P3');
+    expect(overridden.parts[2].notes.some((n) => n.role === 'melody' && n.measureIndex === 0)).toBe(true);
+    for (const p of overridden.parts) {
+      for (const n of p.notes) {
+        if (n.doubleStopPitch !== undefined) {
+          expect(canPlayDoubleStop(p.instrument, n.pitch, n.doubleStopPitch, 0.85)).toBe(true);
+        }
+      }
+    }
+  });
 });

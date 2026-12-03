@@ -17,6 +17,7 @@ function getFirstRealMidiPath(): string {
 }
 
 async function waitForScoreReady(page: import('@playwright/test').Page, expectedInstruments?: number) {
+  await expect(page.locator('[data-testid="fatal-error-panel"]')).toBeHidden();
   const viewer = page.locator('[data-testid="score-viewer"]');
   await expect(viewer).toBeVisible({ timeout: 20000 });
   await expect(viewer).toHaveAttribute('data-state', 'ready', { timeout: 20000 });
@@ -61,6 +62,40 @@ test.describe('Partitura Studio E2E (8 Scenarios)', () => {
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, `02-quartet-${proj}.png`), fullPage: false });
+
+    // Verify zero emoji codepoints in DOM and sticky top transport bar remains pinned during scroll
+    const hasEmoji = await page.evaluate(() => /[\u{1F300}-\u{1FAFF}]/u.test(document.body.innerText));
+    expect(hasEmoji).toBe(false);
+
+    await page.evaluate(() => window.scrollTo(0, 400));
+    const headerBox = await page.locator('[data-testid="sticky-transport-header"]').boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(headerBox!.y).toBeLessThanOrEqual(8);
+    await page.evaluate(() => window.scrollTo(0, 0));
+
+    // Verify quick transposition, solo rotation toggle, section override, and chord inspector
+    await page.locator('[data-testid="transpose-up"]').click();
+    await expect(page.locator('[data-testid="current-key-badge"]')).toContainText('+1');
+    await page.locator('[data-testid="toggle-melody-rotation"]').click();
+    await expect(page.locator('[data-testid="toggle-melody-rotation"]')).toHaveAttribute('aria-pressed', 'false');
+    await page.locator('[data-testid="toggle-melody-rotation"]').click();
+    await expect(page.locator('[data-testid="toggle-melody-rotation"]')).toHaveAttribute('aria-pressed', 'true');
+
+    await page.locator('[data-testid="section-block-0"]').click();
+    await page.locator('[data-testid="section-melody-select"]').selectOption('P3');
+    await waitForScoreReady(page, 4);
+
+    const chordSelect = page.locator('[data-testid="chord-override-select"]');
+    if ((await chordSelect.count()) > 0) {
+      const optionCount = await chordSelect.locator('option').count();
+      if (optionCount > 1) {
+        const secondVal = await chordSelect.locator('option').nth(1).getAttribute('value');
+        if (secondVal) {
+          await chordSelect.selectOption(secondVal);
+          await waitForScoreReady(page, 4);
+        }
+      }
+    }
 
     // Scenario 2: Edit metadata, change ensembles (quartet -> quintet_cb -> vn_vc_duo), adjust sliders
     if (isMobile) {

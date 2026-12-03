@@ -5,5 +5,6 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     testTimeout: 30000,
+    exclude: ['**/node_modules/**', '**/dist/**', '**/tests/e2e/**'],
   },
 });

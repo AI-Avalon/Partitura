@@ -7,6 +7,7 @@ import { buildSyntheticMidi, loadMidiDataFixtures, type MidiFixture } from '../h
 import { ingestAndNormalizeMidi } from '../../src/engine/analyzer/ingest';
 import { arrangeScore } from '../../src/engine/arranger/arrange';
 import { ENSEMBLE_PROFILES } from '../../src/engine/playability/ensembles';
+import { MeasureAccidentalTracker } from '../../src/export/musicxml/accidentalTracker';
 import { buildMusicXml } from '../../src/export/musicxml/builder';
 import { buildMxl } from '../../src/export/musicxml/mxl';
 
@@ -351,5 +352,71 @@ describe('Layer 2: MusicXML 4.0 & MXL Exporter Verification', () => {
 
     expect(warnings).toEqual([]);
     expect(errors).toEqual([]);
+  });
+
+  it('spells key-aware enharmonics, balanced wedges, and toggles Cello Tenor Clef cleanly', () => {
+    // 1. Enharmonic accuracy: F# in D Major (fifths=2), C# leading tone in D Minor (fifths=-1)
+    const dMajTracker = new MeasureAccidentalTracker(2, 'major');
+    const fSharp = dMajTracker.spell(66, false);
+    expect(fSharp.step).toBe('F');
+    expect(fSharp.alter).toBe(1);
+    expect(fSharp.accidentalXml).toBeUndefined();
+
+    const dMinTracker = new MeasureAccidentalTracker(-1, 'minor');
+    const cSharp = dMinTracker.spell(61, false);
+    expect(cSharp.step).toBe('C');
+    expect(cSharp.alter).toBe(1);
+    expect(cSharp.accidentalXml).toBe('sharp');
+
+    // 2. Cello Tenor Clef (C4) toggle & balanced <wedge> start/stop tags
+    const q = 480;
+    const highCelloMidi = buildSyntheticMidi({
+      tracks: [
+        {
+          name: 'HighMelody',
+          notes: [62, 64, 65, 67, 69, 67, 65, 64].map((p, i) => ({
+            tick: i * q,
+            duration: q,
+            pitch: p,
+            velocity: 60 + i * 6,
+          })),
+        },
+        {
+          name: 'LowBass',
+          notes: [
+            { tick: 0, duration: 4 * q, pitch: 48, velocity: 70 },
+            { tick: 4 * q, duration: 4 * q, pitch: 43, velocity: 70 },
+          ],
+        },
+      ],
+    });
+    const norm = ingestAndNormalizeMidi(highCelloMidi, { fileName: 'high-cello.mid' });
+    const withTenor = arrangeScore(norm, {
+      ensembleId: 'string_quartet',
+      melodyRotation: 0.9,
+      melodyRotationEnabled: true,
+      countermelodyDensity: 0.4,
+      pizzUsage: 0.1,
+      difficulty: 0.7,
+      enableCelloTenorClef: true,
+      tempoMultiplier: 1.0,
+      sectionOverrides: { 0: { melodyPartId: 'P4' } },
+      metadata: { title: 'TenorClefOn', subtitle: '', composer: 'Test', arranger: 'Partitura' },
+    });
+    const xmlTenor = buildMusicXml(withTenor, { encodingDate: '2026-12-03' });
+    expect(XMLValidator.validate(xmlTenor)).toBe(true);
+    expect(xmlTenor).toContain('<sign>C</sign>');
+    expect(xmlTenor).toContain('<line>4</line>');
+
+    // Verify every wedge start has a matching wedge stop
+    const wedgeStarts = (xmlTenor.match(/<wedge type="(crescendo|diminuendo)"\/>/g) ?? []).length;
+    const wedgeStops = (xmlTenor.match(/<wedge type="stop"\/>/g) ?? []).length;
+    expect(wedgeStarts).toBe(wedgeStops);
+
+    const withoutTenor = arrangeScore(norm, {
+      ...withTenor.params,
+      enableCelloTenorClef: false,
+    });
+    expect(withoutTenor.parts[3].measureClefs.every((c) => c === 'F4')).toBe(true);
   });
 });
