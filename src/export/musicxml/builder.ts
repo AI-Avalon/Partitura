@@ -13,6 +13,10 @@ import { decomposeSpanToAtoms, type RhythmAtom } from './rhythmDecomposer';
 export interface MusicXmlBuildOptions {
   partIds?: string[];
   encodingDate?: string;
+  measureRange?: {
+    startMeasureIndex: number;
+    endMeasureIndex: number; // inclusive
+  };
 }
 
 function escapeXml(text: string): string {
@@ -159,7 +163,7 @@ function renderTechniqueWords(tech: TechniqueType): string | null {
     case 'spiccato':
       return 'spiccato';
     case 'tremolo':
-      return null; // Tremolo uses single-note ornament slashes
+      return null;
   }
 }
 
@@ -181,6 +185,12 @@ export function buildMusicXml(
       suggestion: 'MIDIファイルを読み直してから再度ダウンロードをお試しください。',
     });
   }
+
+  const startMi = Math.max(0, options.measureRange?.startMeasureIndex ?? 0);
+  const endMi = Math.min(
+    arrangement.measures.length - 1,
+    options.measureRange?.endMeasureIndex ?? arrangement.measures.length - 1,
+  );
 
   const divisions = arrangement.divisions;
   const ticksPerDiv = 480 / divisions;
@@ -207,7 +217,7 @@ export function buildMusicXml(
   lines.push(`    <creator type="arranger">${escapeXml(arranger)}</creator>`);
   lines.push('    <rights>Arranged with Partitura (Client-side String Arranger)</rights>');
   lines.push('    <encoding>');
-  lines.push('      <software>Partitura 1.0.0</software>');
+  lines.push('      <software>Partitura 1.1.0</software>');
   lines.push(`      <encoding-date>${escapeXml(encodingDate)}</encoding-date>`);
   lines.push('      <supports element="accidental" type="yes"/>');
   lines.push('      <supports element="beam" type="yes"/>');
@@ -220,7 +230,7 @@ export function buildMusicXml(
   lines.push('    <scaling><millimeters>7.05556</millimeters><tenths>40</tenths></scaling>');
   lines.push('  </defaults>');
 
-  // Credits
+  // Credits (only on page 1 when starting at measure 0 or rendering sliced preview)
   lines.push('  <credit page="1">');
   lines.push(
     `    <credit-words default-x="612" default-y="1510" font-size="22" font-weight="bold" justify="center" valign="top">${escapeXml(title)}</credit-words>`,
@@ -284,37 +294,39 @@ export function buildMusicXml(
     let prevMuted = false;
     let prevDynamic = '';
     let slurActive = false;
+    let wedgeActive = false;
 
-    for (let mi = 0; mi < arrangement.measures.length; mi++) {
+    for (let mi = startMi; mi <= endMi; mi++) {
       const m = arrangement.measures[mi];
       const measureDivs = Math.round(m.durationTicks / ticksPerDiv);
+      const isFirstEmitted = mi === startMi;
       lines.push(`    <measure number="${m.number}">`);
 
       const keyStr = `${m.fifths}:${m.mode}`;
       const timeStr = `${m.beats}/${m.beatType}`;
       const curClef = part.measureClefs[mi] ?? part.defaultClef;
 
-      const needAttrs = mi === 0 || keyStr !== prevKey || timeStr !== prevTime || curClef !== prevClef;
+      const needAttrs = isFirstEmitted || keyStr !== prevKey || timeStr !== prevTime || curClef !== prevClef;
       if (needAttrs) {
         lines.push('      <attributes>');
-        if (mi === 0) {
+        if (isFirstEmitted) {
           lines.push(`        <divisions>${divisions}</divisions>`);
         }
-        if (mi === 0 || keyStr !== prevKey) {
+        if (isFirstEmitted || keyStr !== prevKey) {
           lines.push('        <key>');
           lines.push(`          <fifths>${m.fifths}</fifths>`);
           lines.push(`          <mode>${m.mode}</mode>`);
           lines.push('        </key>');
           prevKey = keyStr;
         }
-        if (mi === 0 || timeStr !== prevTime) {
+        if (isFirstEmitted || timeStr !== prevTime) {
           lines.push('        <time>');
           lines.push(`          <beats>${m.beats}</beats>`);
           lines.push(`          <beat-type>${m.beatType}</beat-type>`);
           lines.push('        </time>');
           prevTime = timeStr;
         }
-        if (mi === 0 || curClef !== prevClef) {
+        if (isFirstEmitted || curClef !== prevClef) {
           const c = clefToXml(curClef);
           lines.push('        <clef>');
           lines.push(`          <sign>${c.sign}</sign>`);
@@ -322,7 +334,7 @@ export function buildMusicXml(
           lines.push('        </clef>');
           prevClef = curClef;
         }
-        if (mi === 0 && isCb) {
+        if (isFirstEmitted && isCb) {
           lines.push('        <transpose>');
           lines.push('          <diatonic>0</diatonic>');
           lines.push('          <chromatic>0</chromatic>');
@@ -332,7 +344,7 @@ export function buildMusicXml(
         lines.push('      </attributes>');
       }
 
-      // Section rehearsal mark on top part only (note: enclosure goes on <rehearsal>, NEVER <direction>)
+      // Section rehearsal mark on top part only (enclosure strictly on <rehearsal>, NEVER <direction>)
       if (pIdx === 0 && m.sectionLabel && m.sectionLabel !== prevSection) {
         lines.push('      <direction placement="above">');
         lines.push('        <direction-type>');
@@ -359,21 +371,25 @@ export function buildMusicXml(
 
       const events = buildMeasureEventsForPart(part, m, divisions);
       if (events.length === 0) {
-        // Explicit whole-measure rest (prevents Dorico empty-measure alignment collapse)
+        if (wedgeActive) {
+          lines.push('      <direction placement="below">');
+          lines.push('        <direction-type><wedge type="stop"/></direction-type>');
+          lines.push('      </direction>');
+          wedgeActive = false;
+        }
         lines.push('      <note>');
         lines.push('        <rest measure="yes"/>');
         lines.push(`        <duration>${measureDivs}</duration>`);
         lines.push('        <voice>1</voice>');
         lines.push('      </note>');
       } else {
-        const accTracker = new MeasureAccidentalTracker(m.fifths);
+        const accTracker = new MeasureAccidentalTracker(m.fifths, m.mode);
         const beams = computeBeamTags(events);
 
         for (let ei = 0; ei < events.length; ei++) {
           const ev = events[ei];
           const n = ev.note;
 
-          // Technique / Mute / Dynamic directions before first atom of note
           if (n && !ev.atom.isRest && !ev.atom.tieStop) {
             if (n.muted !== prevMuted) {
               lines.push('      <direction placement="above">');
@@ -409,9 +425,29 @@ export function buildMusicXml(
               lines.push('      </direction>');
               prevDynamic = n.dynamic;
             }
+
+            if (n.wedgeStart) {
+              if (wedgeActive) {
+                lines.push('      <direction placement="below">');
+                lines.push('        <direction-type><wedge type="stop"/></direction-type>');
+                lines.push('      </direction>');
+              }
+              lines.push('      <direction placement="below">');
+              lines.push('        <direction-type>');
+              lines.push(`          <wedge type="${n.wedgeStart}"/>`);
+              lines.push('        </direction-type>');
+              lines.push('      </direction>');
+              wedgeActive = true;
+            }
           }
 
           if (ev.atom.isRest) {
+            if (wedgeActive) {
+              lines.push('      <direction placement="below">');
+              lines.push('        <direction-type><wedge type="stop"/></direction-type>');
+              lines.push('      </direction>');
+              wedgeActive = false;
+            }
             lines.push('      <note>');
             lines.push('        <rest/>');
             lines.push(`        <duration>${ev.atom.durationDivs}</duration>`);
@@ -462,16 +498,26 @@ export function buildMusicXml(
                 notationItems.push('<slur type="start" number="1"/>');
                 slurActive = true;
               }
-              const isLastMeasureNote =
-                mi === arrangement.measures.length - 1 &&
-                ei === events.length - 1;
+              const isLastMeasureNote = mi === endMi && ei === events.length - 1;
               if ((n!.slurStop || isLastMeasureNote) && !ev.atom.tieStart && slurActive) {
                 notationItems.push('<slur type="stop" number="1"/>');
                 slurActive = false;
               }
-              if (n!.technique === 'spiccato' && !ev.atom.tieStop) {
-                notationItems.push('<articulations><staccato/></articulations>');
+
+              const articulations: string[] = [];
+              if ((n!.technique === 'spiccato' || n!.articulation === 'staccato') && !ev.atom.tieStop) {
+                articulations.push('<staccato/>');
               }
+              if (n!.articulation === 'tenuto' && !ev.atom.tieStop) {
+                articulations.push('<tenuto/>');
+              }
+              if (n!.articulation === 'accent' && !ev.atom.tieStop) {
+                articulations.push('<accent/>');
+              }
+              if (articulations.length > 0) {
+                notationItems.push(`<articulations>${articulations.join('')}</articulations>`);
+              }
+
               // Single-note non-tuplet tremolo only (avoids Dorico 6.2.30 tuplet tremolo bug)
               if (n!.technique === 'tremolo' && n!.doubleStopPitch === undefined) {
                 notationItems.push('<ornaments><tremolo type="single">3</tremolo></ornaments>');
@@ -480,6 +526,9 @@ export function buildMusicXml(
                 notationItems.push(
                   `<technical>${n!.bow === 'down' ? '<down-bow/>' : '<up-bow/>'}</technical>`,
                 );
+              }
+              if (n!.fermata && !ev.atom.tieStart) {
+                notationItems.push('<fermata type="upright"/>');
               }
             }
 
@@ -499,6 +548,13 @@ export function buildMusicXml(
             const dsWritten = isCb ? n!.doubleStopPitch + 12 : n!.doubleStopPitch;
             const dsSp = accTracker.spell(dsWritten, ev.atom.tieStop);
             emitSingleNote(dsSp, true);
+          }
+
+          if (n && !ev.atom.tieStart && (n.wedgeStop || (mi === endMi && ei === events.length - 1)) && wedgeActive) {
+            lines.push('      <direction placement="below">');
+            lines.push('        <direction-type><wedge type="stop"/></direction-type>');
+            lines.push('      </direction>');
+            wedgeActive = false;
           }
         }
       }
