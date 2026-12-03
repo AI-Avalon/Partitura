@@ -5,11 +5,13 @@ import type {
   ArrangeParams,
   ArrangementResult,
   ClefType,
-  DynamicLevel,
+  DoubleStopDensity,
   MeasureInfo,
   NormalizedNote,
   NormalizedScore,
   NoteRole,
+  SectionDefinition,
+  SectionTextureMode,
   TechniqueType,
 } from '../../types/arrangement';
 import {
@@ -20,8 +22,9 @@ import {
 import {
   computeMeasureClefs,
   foldPitchToRange,
-  getMaxPitchForRole,
+  getMaxPitchForPart,
   INSTRUMENT_PROFILES,
+  scorePitchInSweetSpot,
 } from '../playability/instruments';
 import { canPlayDoubleStop } from '../playability/doubleStop';
 import { hasLilViolation, makePitchLilSafe } from '../playability/lil';
@@ -29,18 +32,26 @@ import { separateVoices } from '../analyzer/voices';
 import { analyzeHarmony } from '../analyzer/harmony';
 import { analyzeStructure } from '../analyzer/structure';
 import { analyzeTexture } from '../analyzer/texture';
-
-function velocityToDynamic(vel: number): DynamicLevel {
-  if (vel < 36) return 'pp';
-  if (vel < 54) return 'p';
-  if (vel < 72) return 'mp';
-  if (vel < 90) return 'mf';
-  if (vel < 108) return 'f';
-  return 'ff';
-}
+import {
+  computeOptimalKeyRecommendations,
+  detectOriginalKey,
+  transposeKeySignature,
+} from './transposition';
+import { placePhraseCoherently, segmentNotesIntoPhrases } from './registerEngine';
+import {
+  buildRelayArpeggioForMeasure,
+  chooseVoiceLeadingPitch,
+  inferSectionTextureMode,
+  maybeAttachDoubleStop,
+} from './voicing';
+import { applyExpressiveMarkings, enforcePhysicalTechniqueRests } from './expression';
 
 function snapTick(tick: number, step: number): number {
   return Math.round(tick / step) * step;
+}
+
+function getBeatTicks(m: MeasureInfo): number {
+  return Math.round((480 * 4) / m.beatType);
 }
 
 /**
@@ -61,115 +72,263 @@ function clampNoteToMeasure(
   return { startTick: s, durationTicks: e - s };
 }
 
+function findMeasureForTick(measures: MeasureInfo[], tick: number): number {
+  let lo = 0;
+  let hi = measures.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const m = measures[mid];
+    if (tick < m.startTick) hi = mid - 1;
+    else if (tick >= m.startTick + m.durationTicks) lo = mid + 1;
+    else return mid;
+  }
+  return Math.max(0, Math.min(measures.length - 1, lo));
+}
+
+function resolveDoubleStopDensity(params: ArrangeParams): DoubleStopDensity {
+  if (params.doubleStopDensity) return params.doubleStopDensity;
+  if (params.difficulty >= 0.75) return 'rich';
+  if (params.difficulty >= 0.35) return 'subtle';
+  return 'none';
+}
+
+function isPartViolinII(parts: EnsemblePartSpec[], pIdx: number): boolean {
+  const spec = parts[pIdx];
+  return spec.instrument === 'violin' && spec.defaultRoleBias !== 'high';
+}
+
 /**
- * Selects which part carries the primary melody for each measure using Viterbi DP
- * over section blocks controlled by `melodyRotation` (0..1).
+ * Builds contiguous formal sections (A, A', B, ...) and selects melody ownership per section
+ * using Sweet-Spot evaluation + Viterbi DP + user sectionOverrides.
  */
-function selectMelodyOwners(
+function buildSectionsAndOwners(
   measures: MeasureInfo[],
+  melByMeasure: NormalizedNote[][],
   parts: EnsemblePartSpec[],
-  melodyRotation: number,
-): number[] {
+  params: ArrangeParams,
+): { sections: SectionDefinition[]; measureOwners: (number | null)[] } {
   const mCount = measures.length;
   const pCount = parts.length;
-  if (mCount === 0 || pCount === 0) return [];
-  if (pCount === 1) return new Array(mCount).fill(0);
+  if (mCount === 0 || pCount === 0) {
+    return { sections: [], measureOwners: [] };
+  }
 
-  // Identify contiguous section segments
-  const segments: { start: number; end: number; label: string }[] = [];
+  const rawSegments: { start: number; end: number; label: string }[] = [];
   for (let i = 0; i < mCount; i++) {
-    const lbl = measures[i].sectionLabel;
-    const prev = segments[segments.length - 1];
+    const lbl = measures[i].sectionLabel || 'A';
+    const prev = rawSegments[rawSegments.length - 1];
     if (prev && prev.label === lbl && i - prev.start < 8) {
       prev.end = i;
     } else {
-      segments.push({ start: i, end: i, label: lbl });
+      rawSegments.push({ start: i, end: i, label: lbl });
     }
   }
-  // If piece only produced 1 segment >= 8 bars, split into 4-bar phrases so high rotation can rotate!
-  if (segments.length === 1 && mCount >= 8) {
-    segments.length = 0;
+  if (rawSegments.length === 1 && mCount >= 8) {
+    rawSegments.length = 0;
     const step = Math.max(4, Math.floor(mCount / 2));
     for (let s = 0; s < mCount; s += step) {
-      segments.push({ start: s, end: Math.min(mCount - 1, s + step - 1), label: s === 0 ? 'A' : "A'" });
+      rawSegments.push({ start: s, end: Math.min(mCount - 1, s + step - 1), label: s === 0 ? 'A' : "A'" });
     }
   }
 
-  // Viterbi DP across segments
-  const dp: number[][] = Array.from({ length: segments.length }, () => new Array(pCount).fill(-Infinity));
-  const back: number[][] = Array.from({ length: segments.length }, () => new Array(pCount).fill(0));
-
-  for (let p = 0; p < pCount; p++) {
-    const part = parts[p];
-    const basePref =
-      part.defaultRoleBias === 'high' ? 12 : part.instrument === 'cello' ? 5 : part.instrument === 'viola' ? 4 : -4;
-    dp[0][p] = p === 0 ? basePref + (1 - melodyRotation) * 20 : basePref;
+  for (let si = 0; si < rawSegments.length; si++) {
+    for (let mi = rawSegments[si].start; mi <= rawSegments[si].end; mi++) {
+      measures[mi].sectionIndex = si;
+    }
   }
 
-  for (let s = 1; s < segments.length; s++) {
-    for (let cur = 0; cur < pCount; cur++) {
-      const part = parts[cur];
-      // Avoid putting sustained solo melody on Contrabass unless no alternative
-      const instPenalty = part.instrument === 'contrabass' ? -40 : 0;
-      const singingBonus =
-        part.instrument === 'cello' && melodyRotation >= 0.5 ? 10 * melodyRotation :
-        part.instrument === 'viola' && melodyRotation >= 0.6 ? 7 * melodyRotation : 0;
+  const rotationEnabled =
+    params.melodyRotationEnabled !== undefined
+      ? params.melodyRotationEnabled
+      : params.melodyRotation > 0.05;
+  const rotationAmount = rotationEnabled ? Math.max(0.05, params.melodyRotation) : 0;
 
-      for (let prev = 0; prev < pCount; prev++) {
-        const switched = cur !== prev;
-        let transScore: number;
-        if (switched) {
-          transScore = melodyRotation >= 0.75 ? 18 * melodyRotation : melodyRotation >= 0.4 ? 6 * melodyRotation : -15;
-        } else {
-          transScore = melodyRotation >= 0.8 ? -8 : 10 * (1 - melodyRotation);
+  const allowedSet = new Set(
+    params.rotationTargetPartIds && params.rotationTargetPartIds.length > 0
+      ? params.rotationTargetPartIds
+      : parts.filter((p) => p.instrument !== 'contrabass').map((p) => p.partId),
+  );
+  // Ensure at least part 0 is eligible
+  const eligibleIdxs = parts
+    .map((p, idx) => ({ p, idx }))
+    .filter((x) => allowedSet.has(x.p.partId))
+    .map((x) => x.idx);
+  if (eligibleIdxs.length === 0) eligibleIdxs.push(0);
+
+  // Evaluate Sweet-Spot compatibility of each part on each section's melody
+  const secSweetScores: number[][] = rawSegments.map((seg) => {
+    const secMel: NormalizedNote[] = [];
+    for (let mi = seg.start; mi <= seg.end; mi++) {
+      secMel.push(...melByMeasure[mi]);
+    }
+    return parts.map((spec, pIdx) => {
+      if (secMel.length === 0) return spec.defaultRoleBias === 'high' ? 8 : 0;
+      const prof = INSTRUMENT_PROFILES[spec.instrument];
+      const maxP = getMaxPitchForPart(spec.instrument, isPartViolinII(parts, pIdx), true, params.difficulty);
+      const placed = placePhraseCoherently(
+        secMel,
+        prof.minPitch,
+        maxP,
+        spec.instrument,
+        spec.defaultRoleBias,
+        'melody',
+      );
+      let sum = 0;
+      for (const p of placed.pitches) {
+        sum += scorePitchInSweetSpot(p, spec.instrument, spec.defaultRoleBias, 'melody');
+      }
+      return sum / Math.max(1, placed.pitches.length);
+    });
+  });
+
+  // DP over rawSegments for automatic owners
+  const autoOwners = new Array<number>(rawSegments.length).fill(eligibleIdxs[0]);
+  if (rotationEnabled && eligibleIdxs.length > 1) {
+    const dp: number[][] = Array.from({ length: rawSegments.length }, () => new Array(pCount).fill(-Infinity));
+    const back: number[][] = Array.from({ length: rawSegments.length }, () => new Array(pCount).fill(0));
+
+    for (const p of eligibleIdxs) {
+      const part = parts[p];
+      const basePref =
+        part.defaultRoleBias === 'high' ? 10 : part.instrument === 'cello' ? 6 : part.instrument === 'viola' ? 5 : 2;
+      dp[0][p] =
+        (p === 0 ? basePref + (1 - rotationAmount) * 20 : basePref) + secSweetScores[0][p] * 0.55;
+    }
+
+    for (let s = 1; s < rawSegments.length; s++) {
+      for (const cur of eligibleIdxs) {
+        const part = parts[cur];
+        const instPenalty = part.instrument === 'contrabass' ? -40 : 0;
+        const singingBonus =
+          part.instrument === 'cello' && rotationAmount >= 0.45
+            ? 10 * rotationAmount
+            : part.instrument === 'viola' && rotationAmount >= 0.45
+              ? 8 * rotationAmount
+              : isPartViolinII(parts, cur) && rotationAmount >= 0.55
+                ? 7 * rotationAmount
+                : 0;
+
+        for (const prev of eligibleIdxs) {
+          if (!Number.isFinite(dp[s - 1][prev])) continue;
+          const switched = cur !== prev;
+          let transScore: number;
+          if (switched) {
+            transScore =
+              rotationAmount >= 0.75 ? 20 * rotationAmount : rotationAmount >= 0.35 ? 9 * rotationAmount : -14;
+          } else {
+            transScore = rotationAmount >= 0.75 ? -10 : 10 * (1 - rotationAmount);
+          }
+          // Reward cycling to a part not yet featured as solo
+          const total =
+            dp[s - 1][prev] +
+            transScore +
+            singingBonus +
+            instPenalty +
+            secSweetScores[s][cur] * 0.45;
+          if (total > dp[s][cur]) {
+            dp[s][cur] = total;
+            back[s][cur] = prev;
+          }
         }
-        const total = dp[s - 1][prev] + transScore + singingBonus + instPenalty;
-        if (total > dp[s][cur]) {
-          dp[s][cur] = total;
-          back[s][cur] = prev;
+      }
+    }
+
+    let bestLast = eligibleIdxs[0];
+    for (const p of eligibleIdxs) {
+      if (dp[rawSegments.length - 1][p] > dp[rawSegments.length - 1][bestLast]) {
+        bestLast = p;
+      }
+    }
+    autoOwners[rawSegments.length - 1] = bestLast;
+    for (let s = rawSegments.length - 2; s >= 0; s--) {
+      autoOwners[s] = back[s + 1][autoOwners[s + 1]];
+    }
+
+    // When high rotation across 4+ parts on >= 4 sections, encourage even wider participation (Vn2/Va/Vc)
+    if (rotationAmount >= 0.75 && rawSegments.length >= 3 && eligibleIdxs.length >= 3) {
+      const used = new Set(autoOwners);
+      if (used.size < Math.min(eligibleIdxs.length, rawSegments.length)) {
+        const missing = eligibleIdxs.filter((idx) => !used.has(idx));
+        for (let s = 1; s < rawSegments.length && missing.length > 0; s++) {
+          const dupCount = autoOwners.filter((o) => o === autoOwners[s]).length;
+          if (dupCount > 1) {
+            autoOwners[s] = missing.shift()!;
+          }
         }
       }
     }
   }
 
-  const segOwners = new Array<number>(segments.length).fill(0);
-  let bestLast = 0;
-  for (let p = 1; p < pCount; p++) {
-    if (dp[segments.length - 1][p] > dp[segments.length - 1][bestLast]) {
-      bestLast = p;
+  const sections: SectionDefinition[] = [];
+  const measureOwners = new Array<number | null>(mCount).fill(0);
+
+  for (let si = 0; si < rawSegments.length; si++) {
+    const seg = rawSegments[si];
+    const ov = params.sectionOverrides?.[si];
+    let ownerIdx: number | null = autoOwners[si];
+
+    if (ov?.melodyPartId === 'none') {
+      ownerIdx = null;
+    } else if (ov?.melodyPartId && ov.melodyPartId !== 'auto') {
+      const foundIdx = parts.findIndex((p) => p.partId === ov.melodyPartId);
+      if (foundIdx >= 0) ownerIdx = foundIdx;
+    } else if (ov?.partRoles) {
+      const explicitMel = Object.entries(ov.partRoles).find(([, r]) => r === 'melody');
+      if (explicitMel) {
+        const foundIdx = parts.findIndex((p) => p.partId === explicitMel[0]);
+        if (foundIdx >= 0) ownerIdx = foundIdx;
+      }
     }
-  }
-  segOwners[segments.length - 1] = bestLast;
-  for (let s = segments.length - 2; s >= 0; s--) {
-    segOwners[s] = back[s + 1][segOwners[s + 1]];
+
+    const secMeasures = measures.slice(seg.start, seg.end + 1);
+    const autoTex = inferSectionTextureMode(
+      secMeasures,
+      si,
+      rawSegments.length,
+      pCount,
+      params.countermelodyDensity,
+    );
+    const resolvedTex: Exclude<SectionTextureMode, 'auto'> =
+      ov?.textureMode && ov.textureMode !== 'auto' ? ov.textureMode : autoTex;
+
+    const ownerPart = ownerIdx !== null ? parts[ownerIdx] : null;
+    sections.push({
+      index: si,
+      id: `sec-${si}`,
+      label: seg.label,
+      startMeasureIndex: seg.start,
+      endMeasureIndex: seg.end,
+      melodyPartIndex: ownerIdx,
+      melodyPartId: ownerPart?.partId ?? null,
+      textureMode: resolvedTex,
+      transposeSemitones: (params.transposeSemitones ?? 0) + (ov?.transposeDelta ?? 0),
+    });
+
+    for (let mi = seg.start; mi <= seg.end; mi++) {
+      measureOwners[mi] = ownerIdx;
+    }
   }
 
-  const owners = new Array<number>(mCount).fill(0);
-  for (let s = 0; s < segments.length; s++) {
-    for (let mi = segments[s].start; mi <= segments[s].end; mi++) {
-      owners[mi] = segOwners[s];
-    }
-  }
-  return owners;
+  return { sections, measureOwners };
 }
 
 /**
- * Generates countermelody notes in measures where the melody holds long tones (>= 2 beats)
- * or leaves rests, using a Viterbi path preferring 3rds/6ths/10ths and avoiding parallel 5ths/8ves.
+ * Generates countermelody notes using a Viterbi/continuity scorer preferring 3rds/6ths/10ths,
+ * contrary motion, and avoiding parallel 5ths/8ves.
  */
 function buildCountermelodyForMeasure(
   measure: MeasureInfo,
   melodyNotesInMeasure: NormalizedNote[],
-  targetInstrument: EnsemblePartSpec['instrument'],
+  targetPart: EnsemblePartSpec,
+  isViolinII: boolean,
   difficulty: number,
   gridStep: number,
   prevPitch: number | null,
 ): { notes: Omit<ArrangedNote, 'id'>[]; lastPitch: number | null } {
-  const prof = INSTRUMENT_PROFILES[targetInstrument];
-  const maxP = getMaxPitchForRole(targetInstrument, false, difficulty);
+  const prof = INSTRUMENT_PROFILES[targetPart.instrument];
+  const maxP = getMaxPitchForPart(targetPart.instrument, isViolinII, false, difficulty);
   const chordPcs = measure.chordPcs.length > 0 ? measure.chordPcs : [0, 4, 7];
 
-  // Build candidate pitches in instrument's singing mid-high range
   const cands: number[] = [];
   const lowBound = Math.max(prof.minPitch, prof.openStrings[1]);
   const highBound = Math.min(maxP, prof.minPitch + 26);
@@ -180,8 +339,7 @@ function buildCountermelodyForMeasure(
   }
   if (cands.length === 0) cands.push(Math.min(maxP, prof.minPitch + 12));
 
-  // Subdivide measure into beat or half-beat steps
-  const beatTicks = Math.max(gridStep, Math.round((480 * 4) / measure.beatType));
+  const beatTicks = Math.max(gridStep, getBeatTicks(measure));
   const stepTicks = beatTicks;
   const steps = Math.max(1, Math.floor(measure.durationTicks / stepTicks));
   const out: Omit<ArrangedNote, 'id'>[] = [];
@@ -194,31 +352,30 @@ function buildCountermelodyForMeasure(
     const dur = s === steps - 1 ? measure.startTick + measure.durationTicks - t : stepTicks;
     if (dur < gridStep) continue;
 
-    // Find sounding melody pitch at tick t
     const melNote = melodyNotesInMeasure.find((n) => n.startTick <= t && n.startTick + n.durationTicks > t);
     const melP = melNote ? melNote.pitch : null;
 
     let bestP = cands[0];
     let bestScore = -Infinity;
     for (const c of cands) {
-      let score = -Math.abs(c - curPrev) * 1.1; // stepwise preference
+      let score = -Math.abs(c - curPrev) * 1.15;
+      score += scorePitchInSweetSpot(c, targetPart.instrument, targetPart.defaultRoleBias, 'countermelody') * 0.6;
       if (melP !== null) {
         const dist = Math.abs(melP - c);
-        if (dist < 3) score -= 500; // hard separation >= 3 semitones
+        if (dist < 3) score -= 500;
         const mod = dist % 12;
-        if (mod === 3 || mod === 4 || mod === 8 || mod === 9) score += 16; // 3rds & 6ths
+        if (mod === 3 || mod === 4 || mod === 8 || mod === 9) score += 16;
         else if (mod === 7 || mod === 0) score += 2;
-        // Contrary motion reward & parallel 5th/8ve penalty
         if (prevMelP !== null) {
           const melDir = Math.sign(melP - prevMelP);
           const ctrDir = Math.sign(c - curPrev);
           if (melDir !== 0 && ctrDir !== 0 && melDir !== ctrDir) score += 8;
           const prevMod = Math.abs(prevMelP - curPrev) % 12;
           if ((mod === 0 || mod === 7) && mod === prevMod && melDir === ctrDir && melDir !== 0) {
-            score -= 200; // prohibit parallel 5th / 8ve
+            score -= 220;
           }
         }
-        if (c > melP && targetInstrument !== 'violin') score -= 18;
+        if (c > melP && targetPart.instrument !== 'violin') score -= 18;
       }
       if (score > bestScore) {
         bestScore = score;
@@ -231,7 +388,7 @@ function buildCountermelodyForMeasure(
       startTick: t,
       durationTicks: dur,
       measureIndex: measure.index,
-      velocity: Math.max(48, Math.min(96, Math.round(measure.avgVelocity * 0.85))),
+      velocity: Math.max(46, Math.min(92, Math.round(measure.avgVelocity * 0.82))),
       role: 'countermelody',
       technique: 'arco',
       muted: false,
@@ -244,146 +401,6 @@ function buildCountermelodyForMeasure(
   return { notes: out, lastPitch: curPrev };
 }
 
-function getBeatTicks(m: MeasureInfo): number {
-  return Math.round((480 * 4) / m.beatType);
-}
-
-/**
- * Enforces physical technique switch rests:
- * - pizz <-> arco: >= 0.52s AND >= 1 beat (>= 2 beats when bpm >= 132)
- * - con sord <-> senza sord: >= 2.05s
- * Cancels technique switch if required silence cannot be carved cleanly.
- */
-function enforcePhysicalTechniqueRests(
-  notes: ArrangedNote[],
-  measures: MeasureInfo[],
-  warnings: NormalizationWarning[],
-): void {
-  if (notes.length < 2) return;
-  notes.sort((a, b) => a.startTick - b.startTick);
-
-  let adjustedCount = 0;
-
-  for (let i = 1; i < notes.length; i++) {
-    const prev = notes[i - 1];
-    const cur = notes[i];
-
-    // 1. Muted (con sord.) switching check
-    if (prev.muted !== cur.muted) {
-      const m = measures[cur.measureIndex] ?? measures[0];
-      const secPerTick = 60 / (m.bpm * 480);
-      const minMuteTicks = Math.ceil(2.05 / secPerTick);
-      const gap = cur.startTick - (prev.startTick + prev.durationTicks);
-      if (gap < minMuteTicks) {
-        const neededTrim = minMuteTicks - gap;
-        const mPrev = measures[prev.measureIndex] ?? m;
-        if (prev.durationTicks - neededTrim >= 240 && prev.startTick + prev.durationTicks - neededTrim >= mPrev.startTick) {
-          prev.durationTicks -= neededTrim;
-          adjustedCount++;
-        } else {
-          // Cancel mute transition to keep physically playable
-          cur.muted = prev.muted;
-        }
-      }
-    }
-
-    // 2. Pizz <-> Arco switching check
-    const prevIsPizz = prev.technique === 'pizz';
-    const curIsPizz = cur.technique === 'pizz';
-    if (prevIsPizz !== curIsPizz) {
-      const m = measures[cur.measureIndex] ?? measures[0];
-      const secPerTick = 60 / (m.bpm * 480);
-      const minSecTicks = Math.ceil(0.52 / secPerTick);
-      const beatTicks = getBeatTicks(m);
-      const minBeatTicks = m.bpm >= 132 ? beatTicks * 2 : beatTicks;
-      const requiredGap = Math.max(minSecTicks, minBeatTicks);
-
-      const gap = cur.startTick - (prev.startTick + prev.durationTicks);
-      if (gap < requiredGap) {
-        const shortenBy = requiredGap - gap;
-        if (prev.durationTicks - shortenBy >= 120) {
-          prev.durationTicks -= shortenBy;
-          adjustedCount++;
-        } else {
-          // Cannot safely switch: carry forward previous bow/pizz state
-          cur.technique = prev.technique;
-        }
-      }
-    }
-  }
-
-  if (adjustedCount > 0) {
-    warnings.push({
-      code: 'WARN_TECHNIQUE_REST_ADJUSTED',
-      title: '奏法持ち替え用の物理的休符を確保しました',
-      message: `pizz. / arco や弱音器（con sord.）切替直前の音価を ${adjustedCount} 箇所短縮し、奏者が持ち替え可能な休符を確保しました。`,
-      affectedCount: adjustedCount,
-    });
-  }
-}
-
-/**
- * Applies slurring & down/up bow directions respecting 1-bow stroke duration limits
- * (2.5-3.5s normal, 1.5-2.0s for forte/fortissimo).
- */
-function applyBowingAndSlurs(notes: ArrangedNote[], measures: MeasureInfo[]): void {
-  if (notes.length === 0) return;
-  let slurRunStartIdx = -1;
-  let slurAccumSeconds = 0;
-  let nextBow: 'down' | 'up' = 'down';
-
-  for (let i = 0; i < notes.length; i++) {
-    const n = notes[i];
-    const m = measures[n.measureIndex] ?? measures[0];
-    const sec = (n.durationTicks / 480) * (60 / m.bpm);
-    const maxBowSec = n.velocity >= 90 ? 1.8 : 3.0;
-    n.dynamic = velocityToDynamic(n.velocity);
-
-    if (n.technique === 'pizz' || n.technique === 'spiccato') {
-      if (slurRunStartIdx >= 0 && i - 1 > slurRunStartIdx) {
-        notes[i - 1].slurStop = true;
-      } else if (slurRunStartIdx >= 0) {
-        notes[slurRunStartIdx].slurStart = false;
-      }
-      slurRunStartIdx = -1;
-      slurAccumSeconds = 0;
-      n.bow = undefined;
-      continue;
-    }
-
-    const prev = i > 0 ? notes[i - 1] : null;
-    const isContiguous =
-      prev !== null &&
-      prev.technique !== 'pizz' &&
-      prev.technique !== 'spiccato' &&
-      n.startTick - (prev.startTick + prev.durationTicks) <= 20 &&
-      n.role === prev.role;
-
-    if (!isContiguous || slurAccumSeconds + sec > maxBowSec || (slurRunStartIdx >= 0 && i - slurRunStartIdx >= 4)) {
-      if (slurRunStartIdx >= 0 && i - 1 > slurRunStartIdx) {
-        notes[i - 1].slurStop = true;
-      } else if (slurRunStartIdx >= 0) {
-        notes[slurRunStartIdx].slurStart = false;
-      }
-      slurRunStartIdx = i;
-      slurAccumSeconds = sec;
-      n.slurStart = true;
-      n.bow = nextBow;
-      nextBow = nextBow === 'down' ? 'up' : 'down';
-    } else {
-      slurAccumSeconds += sec;
-    }
-  }
-
-  if (slurRunStartIdx >= 0) {
-    if (notes.length - 1 > slurRunStartIdx) {
-      notes[notes.length - 1].slurStop = true;
-    } else {
-      notes[slurRunStartIdx].slurStart = false;
-    }
-  }
-}
-
 export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams): ArrangementResult {
   const warnings: NormalizationWarning[] = normalized.warnings.map((w) => ({ ...w }));
   const measures: MeasureInfo[] = normalized.measures.map((m) => ({
@@ -391,7 +408,7 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     chordPcs: [...m.chordPcs],
   }));
 
-  // Adjust measure seconds for tempoMultiplier if changed
+  // 1. Tempo multiplier adjustment
   const mul = Math.max(0.5, Math.min(1.5, params.tempoMultiplier || 1.0));
   if (Math.abs(mul - 1.0) > 0.001) {
     let tSec = 0;
@@ -404,34 +421,176 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     }
   }
 
-  // Run analysis stages
+  // 2. Voice separation & structure on original notes, plus Key Recommendations anchored on original pitch
   const voiceRes = separateVoices(normalized.notes, measures, warnings);
-  const analyzedNotes = voiceRes.notes;
-  analyzeHarmony(measures, analyzedNotes);
-  analyzeStructure(measures, analyzedNotes);
-  analyzeTexture(measures, analyzedNotes);
+  const baseAnalyzedNotes = voiceRes.notes;
+  analyzeStructure(measures, baseAnalyzedNotes);
+  analyzeTexture(measures, baseAnalyzedNotes);
+
+  const detectedOriginalKey = detectOriginalKey(baseAnalyzedNotes, measures);
+  const keyRecommendations = computeOptimalKeyRecommendations(baseAnalyzedNotes, measures);
+
+  // Assign preliminary sectionIndex before applying global/section transposition
+  let preSecIdx = 0;
+  for (let mi = 0; mi < measures.length; mi++) {
+    if (mi > 0 && (measures[mi].sectionLabel !== measures[mi - 1].sectionLabel || mi % 8 === 0)) {
+      preSecIdx++;
+    }
+    measures[mi].sectionIndex = preSecIdx;
+  }
+
+  // 3. Apply Global + Section Transposition BEFORE Harmony & Voicing
+  const globalShift = Math.max(-12, Math.min(12, Math.round(params.transposeSemitones ?? 0)));
+  const hasSectionShifts =
+    params.sectionOverrides && Object.values(params.sectionOverrides).some((o) => (o.transposeDelta ?? 0) !== 0);
+
+  const measureShifts = measures.map((m, mi) => {
+    const secIdx = m.sectionIndex ?? 0;
+    const delta = params.sectionOverrides?.[secIdx]?.transposeDelta ?? 0;
+    void mi;
+    return globalShift + delta;
+  });
+
+  if (globalShift !== 0 || hasSectionShifts) {
+    for (let mi = 0; mi < measures.length; mi++) {
+      const m = measures[mi];
+      const baseFifths = m.fifths === 0 && detectedOriginalKey.fifths !== 0 ? detectedOriginalKey.fifths : m.fifths;
+      const baseMode = m.fifths === 0 && detectedOriginalKey.fifths !== 0 ? detectedOriginalKey.mode : m.mode;
+      const transposed = transposeKeySignature(baseFifths, baseMode, measureShifts[mi]);
+      m.fifths = transposed.fifths;
+      m.mode = transposed.mode;
+    }
+    for (const n of baseAnalyzedNotes) {
+      const mi = findMeasureForTick(measures, n.startTick);
+      const shift = measureShifts[mi] ?? globalShift;
+      n.pitch = Math.max(0, Math.min(127, n.pitch + shift));
+      if (n.octaveSiblingPitch !== undefined) {
+        n.octaveSiblingPitch = Math.max(0, Math.min(127, n.octaveSiblingPitch + shift));
+      }
+    }
+  } else {
+    const smfHasNoKeySig = normalized.measures.every((m) => m.fifths === 0 && m.mode === 'major');
+    if (smfHasNoKeySig && (detectedOriginalKey.fifths !== 0 || detectedOriginalKey.mode !== 'major')) {
+      for (const m of measures) {
+        m.fifths = detectedOriginalKey.fifths;
+        m.mode = detectedOriginalKey.mode;
+      }
+    }
+  }
+
+  const effectiveKey =
+    measures.length > 0
+      ? transposeKeySignature(
+          normalized.measures[0]?.fifths === 0 && detectedOriginalKey.fifths !== 0
+            ? detectedOriginalKey.fifths
+            : normalized.measures[0]?.fifths ?? 0,
+          normalized.measures[0]?.fifths === 0 && detectedOriginalKey.fifths !== 0
+            ? detectedOriginalKey.mode
+            : normalized.measures[0]?.mode ?? 'major',
+          globalShift,
+        )
+      : detectedOriginalKey;
+
+  // 4. Harmony analysis on transposed pitches (+ manual chordOverrides)
+  analyzeHarmony(measures, baseAnalyzedNotes, params.chordOverrides);
 
   const profile = getEnsembleProfile(params.ensembleId);
   const channels = assignSafeMidiChannels(profile.parts.length);
   const gridStep = (480 / normalized.divisions) * 3; // 60 ticks = 3 XML divisions
 
-  // Pre-bucket notes by measure
+  // Bucket notes by measure
   const melByMeasure: NormalizedNote[][] = Array.from({ length: measures.length }, () => []);
   const bassByMeasure: NormalizedNote[][] = Array.from({ length: measures.length }, () => []);
   const innerByMeasure: NormalizedNote[][] = Array.from({ length: measures.length }, () => []);
 
   let mPtr = 0;
-  for (const n of analyzedNotes) {
+  for (const n of baseAnalyzedNotes) {
     while (mPtr + 1 < measures.length && n.startTick >= measures[mPtr].startTick + measures[mPtr].durationTicks) {
       mPtr++;
     }
     if (mPtr >= measures.length) continue;
     if (n.voice === 'melody') melByMeasure[mPtr].push(n);
     else if (n.voice === 'bass') bassByMeasure[mPtr].push(n);
-    else innerByMeasure[mPtr].push(n);
+    else if (!n.isOctaveDoubling) innerByMeasure[mPtr].push(n);
   }
 
-  const melodyOwners = selectMelodyOwners(measures, profile.parts, params.melodyRotation);
+  // 5. Formal Sections & Melody Ownership
+  const { sections, measureOwners } = buildSectionsAndOwners(measures, melByMeasure, profile.parts, params);
+
+  // 6. Phrase-Coherent Melody & Bass Placement (NO single-note octave wraparounds!)
+  const melodyPitchMap = new Map<string, number>();
+  let shiftedCount = 0;
+
+  // Group contiguous measures with the same melody owner so phrase placement never splits mid-phrase
+  let mStart = 0;
+  while (mStart < measures.length) {
+    const ownerIdx = measureOwners[mStart];
+    let mEnd = mStart;
+    while (mEnd + 1 < measures.length && measureOwners[mEnd + 1] === ownerIdx) {
+      mEnd++;
+    }
+    if (ownerIdx !== null) {
+      const ownerSpec = profile.parts[ownerIdx];
+      const ownerProf = INSTRUMENT_PROFILES[ownerSpec.instrument];
+      const ownerMax = getMaxPitchForPart(
+        ownerSpec.instrument,
+        isPartViolinII(profile.parts, ownerIdx),
+        true,
+        params.difficulty,
+      );
+      const spanMelNotes: NormalizedNote[] = [];
+      for (let mi = mStart; mi <= mEnd; mi++) {
+        spanMelNotes.push(...melByMeasure[mi]);
+      }
+      const phrases = segmentNotesIntoPhrases(spanMelNotes, measures);
+      for (const ph of phrases) {
+        const placed = placePhraseCoherently(
+          ph,
+          ownerProf.minPitch,
+          ownerMax,
+          ownerSpec.instrument,
+          ownerSpec.defaultRoleBias,
+          'melody',
+        );
+        shiftedCount += placed.shiftedCount;
+        for (let k = 0; k < ph.length; k++) {
+          melodyPitchMap.set(ph[k].id, placed.pitches[k]);
+        }
+      }
+    }
+    mStart = mEnd + 1;
+  }
+
+  // Coherent Bass phrase placement for lowest non-violin instrument
+  const bassPitchMap = new Map<string, number>();
+  const allBassNotes = bassByMeasure.flat();
+  if (allBassNotes.length > 0) {
+    const defaultBassPartIdx = profile.parts.length - 1;
+    const bassSpec = profile.parts[defaultBassPartIdx];
+    const bassProf = INSTRUMENT_PROFILES[bassSpec.instrument];
+    const bassMax = getMaxPitchForPart(
+      bassSpec.instrument,
+      isPartViolinII(profile.parts, defaultBassPartIdx),
+      false,
+      params.difficulty,
+    );
+    const bassPhrases = segmentNotesIntoPhrases(allBassNotes, measures);
+    for (const ph of bassPhrases) {
+      const placed = placePhraseCoherently(
+        ph,
+        bassProf.minPitch,
+        bassMax,
+        bassSpec.instrument,
+        bassSpec.defaultRoleBias,
+        'bass',
+      );
+      shiftedCount += placed.shiftedCount;
+      for (let k = 0; k < ph.length; k++) {
+        bassPitchMap.set(ph[k].id, placed.pitches[k]);
+      }
+    }
+  }
+
   const partDraftNotes: ArrangedNote[][] = Array.from({ length: profile.parts.length }, () => []);
   const partMeasureReasons: string[][] = Array.from({ length: profile.parts.length }, () =>
     new Array(measures.length).fill(''),
@@ -440,82 +599,127 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     new Array(measures.length).fill(false),
   );
 
-  let foldedCount = 0;
+  const prevPitchByPart: (number | null)[] = new Array(profile.parts.length).fill(null);
   let counterPrevPitch: number | null = null;
+  let prevMelPitchForVL: number | null = null;
   let noteSeq = 0;
+  const nextSeq = () => `an-${noteSeq++}`;
+  const baseDoubleStopDensity = resolveDoubleStopDensity(params);
 
   for (let mi = 0; mi < measures.length; mi++) {
     const m = measures[mi];
+    const secIdx = m.sectionIndex ?? 0;
+    const secDef = sections[secIdx];
+    const secOv = params.sectionOverrides?.[secIdx];
+    const secTexture: Exclude<SectionTextureMode, 'auto'> = secDef?.textureMode ?? 'chorale';
+    const secAllowPizz = secOv?.allowPizz !== false;
+    const secDsDensity: DoubleStopDensity =
+      secOv?.doubleStopDensity && secOv.doubleStopDensity !== 'auto'
+        ? secOv.doubleStopDensity
+        : baseDoubleStopDensity;
+    const isSectionPeak = secDef ? mi === secDef.endMeasureIndex || m.avgVelocity >= 90 : m.avgVelocity >= 90;
+
     const melNotes = melByMeasure[mi];
     const bassNotes = bassByMeasure[mi];
     const innerNotes = innerByMeasure[mi];
-    const ownerIdx = melodyOwners[mi] ?? 0;
+    const ownerIdx = measureOwners[mi];
 
-    // Determine whether this measure allows countermelody
+    // Check explicit partRoles overrides in this section
+    const partRoleOverrides = secOv?.partRoles ?? {};
+    const getPartOverride = (pIdx: number) => partRoleOverrides[profile.parts[pIdx].partId] ?? 'auto';
+
+    // Determine countermelody allowance & part
     const longestMelTicks = melNotes.reduce((mx, n) => Math.max(mx, n.durationTicks), 0);
     const hasLongToneOrRest =
       melNotes.length === 0 || longestMelTicks >= getBeatTicks(m) * 2 || melNotes.length <= 2;
     const enableCounter =
-      params.countermelodyDensity >= 0.75
+      secTexture === 'counterpoint' ||
+      (params.countermelodyDensity >= 0.75
         ? true
-        : params.countermelodyDensity >= 0.25 && hasLongToneOrRest && (mi % 2 === 0 || params.countermelodyDensity >= 0.55);
+        : params.countermelodyDensity >= 0.25 && hasLongToneOrRest && (mi % 2 === 0 || params.countermelodyDensity >= 0.55));
 
-    // Pick countermelody part distinct from melody owner & bass
-    let counterPartIdx = -1;
-    if (enableCounter && profile.parts.length >= 2) {
+    let counterPartIdx = profile.parts.findIndex((_, idx) => getPartOverride(idx) === 'countermelody');
+    if (counterPartIdx < 0 && enableCounter && profile.parts.length >= 2) {
       const candidates = profile.parts
         .map((p, idx) => ({ p, idx }))
-        .filter((x) => x.idx !== ownerIdx && x.p.instrument !== 'contrabass');
+        .filter(
+          (x) =>
+            x.idx !== ownerIdx &&
+            x.p.instrument !== 'contrabass' &&
+            getPartOverride(x.idx) === 'auto',
+        );
       if (candidates.length > 0) {
         counterPartIdx = candidates[mi % candidates.length === 0 ? 0 : Math.min(candidates.length - 1, 1)].idx;
       }
     }
 
-    // Cello Octet antiphony: Choir I (0-3) vs Choir II (4-7) in quiet sections, tutti when velocity >= 82
     const isOctet = params.ensembleId === 'cello_octet';
     const octetTutti = m.avgVelocity >= 82 || mi >= measures.length - 4;
     const activeChoir = mi % 8 < 4 ? 0 : 1;
 
-    // 1. Place Melody on ownerIdx
-    const ownerSpec = profile.parts[ownerIdx];
-    const ownerProf = INSTRUMENT_PROFILES[ownerSpec.instrument];
-    const ownerMax = getMaxPitchForRole(ownerSpec.instrument, true, params.difficulty);
-    const ownerIsLower = ownerSpec.instrument === 'cello' || ownerSpec.instrument === 'viola';
+    // Track sounding pitches in this measure for voice-leading & chord-tone completeness
+    const measurePlacedMelPitches: number[] = [];
+    const soundingPcsInMeasure = new Set<number>();
 
-    for (const mn of melNotes) {
-      const clamped = clampNoteToMeasure(mn.startTick, mn.durationTicks, m, gridStep);
-      if (!clamped) continue;
-      const folded = foldPitchToRange(mn.pitch, ownerProf.minPitch, ownerMax);
-      if (folded.shifted) foldedCount++;
-      partDraftNotes[ownerIdx].push({
-        id: `an-${noteSeq++}`,
-        pitch: folded.pitch,
-        startTick: clamped.startTick,
-        durationTicks: clamped.durationTicks,
-        measureIndex: mi,
-        velocity: Math.min(115, Math.max(58, mn.velocity + 6)),
-        role: 'melody',
-        technique: 'arco',
-        muted: false,
-        reasonJa:
-          ownerIdx > 0
-            ? `${m.sectionLabel}セクション：${ownerSpec.abbreviation}へ主旋律ソロを委譲`
-            : `${m.sectionLabel}セクション：主旋律を担当`,
-      });
-      partActiveMeasures[ownerIdx][mi] = true;
+    // A. Place Melody on ownerIdx (unless ownerIdx is null)
+    let ownerIsLower = false;
+    let ownerSpec: EnsemblePartSpec | null = null;
+    if (ownerIdx !== null) {
+      ownerSpec = profile.parts[ownerIdx];
+      const isVn2 = isPartViolinII(profile.parts, ownerIdx);
+      ownerIsLower = ownerSpec.instrument === 'cello' || ownerSpec.instrument === 'viola' || isVn2;
+
+      for (const mn of melNotes) {
+        const clamped = clampNoteToMeasure(mn.startTick, mn.durationTicks, m, gridStep);
+        if (!clamped) continue;
+        const coherentPitch = melodyPitchMap.get(mn.id) ?? mn.pitch;
+        const velBoost = ownerIdx > 0 ? 10 : 6;
+        const note: ArrangedNote = {
+          id: nextSeq(),
+          pitch: coherentPitch,
+          startTick: clamped.startTick,
+          durationTicks: clamped.durationTicks,
+          measureIndex: mi,
+          velocity: Math.min(118, Math.max(62, mn.velocity + velBoost)),
+          role: 'melody',
+          technique: 'arco',
+          muted: false,
+          reasonJa:
+            ownerIdx > 0
+              ? `${m.sectionLabel}セクション：${ownerSpec.abbreviation}へ主旋律ソロを委譲`
+              : `${m.sectionLabel}セクション：主旋律を担当`,
+        };
+        maybeAttachDoubleStop(note, ownerSpec, isVn2, m, secDsDensity, params.difficulty, isSectionPeak);
+        partDraftNotes[ownerIdx].push(note);
+        partActiveMeasures[ownerIdx][mi] = true;
+        measurePlacedMelPitches.push(coherentPitch);
+        soundingPcsInMeasure.add(((coherentPitch % 12) + 12) % 12);
+        prevPitchByPart[ownerIdx] = coherentPitch;
+      }
+      partMeasureReasons[ownerIdx][mi] =
+        ownerIdx > 0
+          ? `${m.sectionLabel}セクション：${ownerSpec.abbreviation}へ主旋律ソロを委譲`
+          : `${m.sectionLabel}セクション：主旋律を担当`;
     }
-    partMeasureReasons[ownerIdx][mi] =
-      ownerIdx > 0
-        ? `${m.sectionLabel}セクション：${ownerSpec.abbreviation}へ主旋律ソロを委譲`
-        : `${m.sectionLabel}セクション：主旋律を担当`;
 
-    // 2. Place Countermelody if active
-    if (counterPartIdx >= 0) {
+    const avgMelPitchInMeasure =
+      measurePlacedMelPitches.length > 0
+        ? Math.round(measurePlacedMelPitches.reduce((a, b) => a + b, 0) / measurePlacedMelPitches.length)
+        : null;
+
+    // B. Place Countermelody
+    if (counterPartIdx >= 0 && counterPartIdx !== ownerIdx) {
       const cSpec = profile.parts[counterPartIdx];
+      const isVn2 = isPartViolinII(profile.parts, counterPartIdx);
+      const melNotesWithCoherent = melNotes.map((mn) => ({
+        ...mn,
+        pitch: melodyPitchMap.get(mn.id) ?? mn.pitch,
+      }));
       const ctr = buildCountermelodyForMeasure(
         m,
-        melNotes,
-        cSpec.instrument,
+        melNotesWithCoherent,
+        cSpec,
+        isVn2,
         params.difficulty,
         gridStep,
         counterPrevPitch,
@@ -524,31 +728,52 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
       for (const cn of ctr.notes) {
         partDraftNotes[counterPartIdx].push({
           ...cn,
-          id: `an-${noteSeq++}`,
+          id: nextSeq(),
         });
+        soundingPcsInMeasure.add(((cn.pitch % 12) + 12) % 12);
+        prevPitchByPart[counterPartIdx] = cn.pitch;
       }
       partActiveMeasures[counterPartIdx][mi] = ctr.notes.length > 0;
       partMeasureReasons[counterPartIdx][mi] = `${m.sectionLabel}セクション：主旋律に応答する対旋律`;
     }
 
-    // 3. Assign Bass and Inner Accompaniment to remaining parts
+    // C. Remaining parts: Bass & Stereoscopic Inner Harmony
     const remainingIdxs = profile.parts
       .map((_, idx) => idx)
       .filter((idx) => idx !== ownerIdx && idx !== counterPartIdx);
 
-    // Lowest non-violin remaining part carries Bass (avoid making Violin play bass in mixed ensembles)
     const nonViolinRemaining = remainingIdxs.filter((idx) => profile.parts[idx].instrument !== 'violin');
+    const explicitBassIdx = remainingIdxs.find((idx) => getPartOverride(idx) === 'pizz_bass');
     const bassPartIdx =
-      nonViolinRemaining.length > 0
-        ? nonViolinRemaining[nonViolinRemaining.length - 1]
-        : remainingIdxs.length > 0 && profile.parts.every((p) => p.instrument === 'violin')
-          ? remainingIdxs[remainingIdxs.length - 1]
-          : -1;
+      explicitBassIdx !== undefined
+        ? explicitBassIdx
+        : nonViolinRemaining.length > 0
+          ? nonViolinRemaining[nonViolinRemaining.length - 1]
+          : remainingIdxs.length > 0 && profile.parts.every((p) => p.instrument === 'violin')
+            ? remainingIdxs[remainingIdxs.length - 1]
+            : -1;
 
-    for (const pIdx of remainingIdxs) {
+    // Process from lowest (Bass) upward so inner voices observe LIL against actual lower sounding pitches
+    const orderedRemaining = [...remainingIdxs].sort((a, b) => {
+      if (a === bassPartIdx) return -1;
+      if (b === bassPartIdx) return 1;
+      return b - a;
+    });
+
+    const lowerPitchesInMeasure: number[] = [];
+    const accompParts = orderedRemaining.filter((idx) => idx !== bassPartIdx);
+
+    for (const pIdx of orderedRemaining) {
       const pSpec = profile.parts[pIdx];
       const prof = INSTRUMENT_PROFILES[pSpec.instrument];
-      const maxP = getMaxPitchForRole(pSpec.instrument, false, params.difficulty);
+      const isVn2 = isPartViolinII(profile.parts, pIdx);
+      const maxP = getMaxPitchForPart(pSpec.instrument, isVn2, false, params.difficulty);
+      const roleOv = getPartOverride(pIdx);
+
+      if (roleOv === 'rest') {
+        partMeasureReasons[pIdx][mi] = `${m.sectionLabel}セクション：引き算のオーケストレーションにより休止`;
+        continue;
+      }
 
       // Antiphonal rest in Cello Octet when soft
       if (isOctet && !octetTutti && pIdx !== bassPartIdx) {
@@ -559,26 +784,47 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
         }
       }
 
-      // Acoustic masking prevention when lower instrument has solo melody
-      if (ownerIsLower && pIdx < ownerIdx && melNotes.length > 0 && params.ensembleId !== 'violin_duo') {
-        if (m.staccatoRatio < 0.3 && m.avgVelocity < 78) {
-          // Leave transparent rest or quiet high pizz
-          if (params.pizzUsage >= 0.4) {
-            const pizzPitch = foldPitchToRange(60 + m.chordRootPc + 12, prof.minPitch, maxP).pitch;
+      // Lean 3-voice subtraction in trio_lean texture (drop 1 middle inner voice gently)
+      if (
+        secTexture === 'trio_lean' &&
+        roleOv === 'auto' &&
+        pIdx !== bassPartIdx &&
+        accompParts.length >= 2 &&
+        pIdx === accompParts[0] &&
+        mi % 2 === 0
+      ) {
+        partMeasureReasons[pIdx][mi] = `${m.sectionLabel}セクション：透明感のある3声テクスチャのため休止`;
+        continue;
+      }
+
+      // Acoustic masking prevention when lower instrument (Vn2 / Va / Vc) has solo melody
+      if (
+        ownerIsLower &&
+        ownerSpec &&
+        ownerIdx !== null &&
+        pIdx < ownerIdx &&
+        melNotes.length > 0 &&
+        params.ensembleId !== 'violin_duo' &&
+        roleOv === 'auto'
+      ) {
+        if (m.staccatoRatio < 0.35 && m.avgVelocity < 82) {
+          if (secAllowPizz && params.pizzUsage >= 0.35) {
+            const pizzPitch = foldPitchToRange(72 + m.chordRootPc, Math.max(prof.minPitch, 67), maxP).pitch;
             partDraftNotes[pIdx].push({
-              id: `an-${noteSeq++}`,
+              id: nextSeq(),
               pitch: pizzPitch,
               startTick: m.startTick,
               durationTicks: Math.min(m.durationTicks, getBeatTicks(m)),
               measureIndex: mi,
-              velocity: 54,
+              velocity: 50,
               role: 'harmony',
+              subRole: 'obbligato',
               technique: 'pizz',
               muted: false,
-              reasonJa: `${ownerSpec.abbreviation}ソロのマスキング回避のため軽量pizz.へ退避`,
+              reasonJa: `${ownerSpec.abbreviation}ソロを引き立てる軽量高音pizz.`,
             });
             partActiveMeasures[pIdx][mi] = true;
-            partMeasureReasons[pIdx][mi] = `${ownerSpec.abbreviation}ソロのマスキング回避`;
+            partMeasureReasons[pIdx][mi] = `${ownerSpec.abbreviation}ソロを引き立てる軽量pizz.`;
           } else {
             partMeasureReasons[pIdx][mi] = `${ownerSpec.abbreviation}ソロの帯域確保のため休止`;
           }
@@ -589,27 +835,83 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
       const isBassRole = pIdx === bassPartIdx;
       const desiredRole: NoteRole = isBassRole ? 'bass' : 'harmony';
 
-      // Choose technique for accompaniment
+      // Choose technique
       let tech: TechniqueType = 'arco';
       let muted = false;
-      let reason = '和声・内声の伴奏テクスチャ';
+      let reason = '和声・内声の立体ボイシング';
 
-      const wantPizz =
-        (params.pizzUsage >= 0.6 && m.arpeggioScore >= 0.25) ||
-        (params.pizzUsage >= 0.35 && m.staccatoRatio >= 0.45 && m.subdivisionDensity < 0.75);
-      if (wantPizz) {
-        tech = 'pizz';
-        reason = '軽快な伴奏リズムのためpizz.を適用';
-      } else if (m.staccatoRatio >= 0.6 && m.subdivisionDensity >= 0.75) {
-        tech = 'spiccato';
-        reason = '高速な連打パッセージのためspiccatoを適用';
-      } else if (m.avgVelocity <= 55 && m.subdivisionDensity < 0.35) {
-        tech = 'sul_tasto';
-        muted = params.difficulty >= 0.5 && m.avgVelocity <= 46;
-        reason = '静謐な持続和声のためsul tastoを適用';
-      } else if (m.avgVelocity >= 102 && m.arpeggioScore >= 0.5) {
-        tech = 'tremolo';
-        reason = '劇的なクライマックスのためトレモロを適用';
+      if (roleOv === 'pizz_bass') {
+        tech = secAllowPizz ? 'pizz' : 'arco';
+        reason = tech === 'pizz' ? '指定によりpizz.ベースを担当' : 'ベースラインを担当';
+      } else {
+        const wantPizz =
+          secAllowPizz &&
+          ((params.pizzUsage >= 0.6 && m.arpeggioScore >= 0.25) ||
+            (params.pizzUsage >= 0.35 && m.staccatoRatio >= 0.45 && m.subdivisionDensity < 0.75));
+        if (wantPizz) {
+          tech = 'pizz';
+          reason = '軽快な伴奏リズムのためpizz.を適用';
+        } else if ((secTexture === 'pulse' || m.staccatoRatio >= 0.6) && m.subdivisionDensity >= 0.65) {
+          tech = 'spiccato';
+          reason = '軽快な刻みパッセージのためspiccatoを適用';
+        } else if (m.avgVelocity <= 55 && m.subdivisionDensity < 0.35) {
+          tech = 'sul_tasto';
+          muted = params.difficulty >= 0.5 && m.avgVelocity <= 46;
+          reason = '静謐な持続和声のためsul tastoを適用';
+        } else if (m.avgVelocity >= 102 && m.arpeggioScore >= 0.5) {
+          tech = 'tremolo';
+          reason = '劇的なクライマックスのためトレモロを適用';
+        }
+      }
+
+      // Priority list of chord pitch classes not yet covered in this measure (3rd & 7th first!)
+      const pcs = m.chordPcs.length > 0 ? m.chordPcs : [m.chordRootPc, (m.chordRootPc + 4) % 12, (m.chordRootPc + 7) % 12];
+      const priorityList: number[] = [];
+      if (pcs.length >= 2 && !soundingPcsInMeasure.has(pcs[1])) priorityList.push(pcs[1]); // 3rd
+      if (pcs.length >= 4 && !soundingPcsInMeasure.has(pcs[3])) priorityList.push(pcs[3]); // 7th
+      for (const pc of pcs) {
+        if (!soundingPcsInMeasure.has(pc) && !priorityList.includes(pc)) priorityList.push(pc);
+      }
+      for (const pc of pcs) {
+        if (!priorityList.includes(pc)) priorityList.push(pc);
+      }
+
+      // Relay Arpeggio path when texture is arpeggio (or overridden to 'arpeggio')
+      const useArpeggioRelay =
+        !isBassRole &&
+        (roleOv === 'arpeggio' || (roleOv === 'auto' && secTexture === 'arpeggio')) &&
+        tech !== 'tremolo';
+
+      if (useArpeggioRelay) {
+        const arpNotes = buildRelayArpeggioForMeasure({
+          measure: m,
+          partSpec: pSpec,
+          isViolinII: isVn2,
+          partSlotInAccomp: Math.max(0, accompParts.indexOf(pIdx)),
+          totalAccompParts: Math.max(1, accompParts.length),
+          chordPcs: pcs,
+          chordRootPc: m.chordRootPc,
+          melodyPitchHint: avgMelPitchInMeasure,
+          lowerBoundPitch: lowerPitchesInMeasure.length > 0 ? Math.min(...lowerPitchesInMeasure) + 3 : prof.minPitch,
+          technique: tech,
+          muted,
+          difficulty: params.difficulty,
+          gridStep,
+          nextSeq,
+        });
+        for (const an of arpNotes) {
+          partDraftNotes[pIdx].push(an);
+          soundingPcsInMeasure.add(((an.pitch % 12) + 12) % 12);
+          prevPitchByPart[pIdx] = an.pitch;
+          if (isBassRole || lowerPitchesInMeasure.length === 0) {
+            lowerPitchesInMeasure.push(an.pitch);
+          }
+        }
+        if (arpNotes.length > 0) {
+          partActiveMeasures[pIdx][mi] = true;
+          partMeasureReasons[pIdx][mi] = `${m.sectionLabel}セクション：分散和音の立体リレー伴奏`;
+        }
+        continue;
       }
 
       const sourcePool = isBassRole
@@ -621,96 +923,124 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
           : bassNotes;
 
       if (sourcePool.length > 0) {
-        // Select notes cleanly without vertical clumping inside a single part
         const usedStarts = new Set<number>();
-        const chordToneBias = remainingIdxs.indexOf(pIdx);
+        const velFactor = ownerIdx !== null && ownerIdx > 0 ? 0.72 : isBassRole ? 0.9 : 0.8;
+
         for (const sn of sourcePool) {
           const clamped = clampNoteToMeasure(sn.startTick, sn.durationTicks, m, gridStep);
           if (!clamped) continue;
           if (usedStarts.has(clamped.startTick)) continue;
           usedStarts.add(clamped.startTick);
 
-          // For violin_duo or harmony parts, spread chord tones across voices
-          let targetPitch = sn.pitch;
-          if (!isBassRole && m.chordPcs.length >= 3 && sn.voice === 'inner') {
-            const pc = m.chordPcs[(chordToneBias + 1) % m.chordPcs.length];
-            const baseOct = Math.floor(prof.minPitch / 12) * 12 + 12;
-            targetPitch = baseOct + pc;
-          }
-          const folded = foldPitchToRange(targetPitch, prof.minPitch, maxP);
-          if (folded.shifted) foldedCount++;
-
-          // Optional playable double stop on forte cadences or string_orchestra divisi
-          let dsPitch: number | undefined;
-          if (
-            pSpec.isDivisiCapable &&
-            m.avgVelocity >= 90 &&
-            m.chordPcs.length >= 2 &&
-            tech === 'arco'
-          ) {
-            const candDs = folded.pitch + (m.chordPcs[1] - m.chordPcs[0] + 12) % 12 || folded.pitch + 4;
-            if (candDs <= maxP && canPlayDoubleStop(pSpec.instrument, folded.pitch, candDs, params.difficulty)) {
-              dsPitch = candDs;
+          let chosenPitch: number;
+          if (isBassRole) {
+            // Use phrase-coherent bass pitch or chordBassPc inversion anchor
+            const baseP = bassPitchMap.get(sn.id) ?? sn.pitch;
+            const folded = foldPitchToRange(baseP, prof.minPitch, maxP).pitch;
+            chosenPitch = folded;
+            if (clamped.startTick === m.startTick && m.chordBassPc !== undefined) {
+              // Snap downbeat bass to recognized slash/inversion bass pitch class if within a 5th
+              const candBass = Math.floor(folded / 12) * 12 + m.chordBassPc;
+              const invCand = foldPitchToRange(candBass, prof.minPitch, maxP).pitch;
+              if (Math.abs(invCand - folded) <= 7) {
+                chosenPitch = invCand;
+              }
             }
+          } else {
+            // Stereoscopic harmonic voicing + voice leading
+            chosenPitch = chooseVoiceLeadingPitch({
+              partSpec: pSpec,
+              isViolinII: isVn2,
+              chordPcs: pcs,
+              chordRootPc: m.chordRootPc,
+              prevPitch: prevPitchByPart[pIdx],
+              prevMelPitch: prevMelPitchForVL,
+              curMelPitch: avgMelPitchInMeasure,
+              lowerSoundingPitches: lowerPitchesInMeasure,
+              upperBoundPitch: avgMelPitchInMeasure !== null && pIdx > (ownerIdx ?? 0) ? avgMelPitchInMeasure - 2 : null,
+              preferredPcPriority: priorityList,
+              difficulty: params.difficulty,
+              role: desiredRole,
+            });
           }
 
-          partDraftNotes[pIdx].push({
-            id: `an-${noteSeq++}`,
-            pitch: folded.pitch,
-            doubleStopPitch: dsPitch,
+          const note: ArrangedNote = {
+            id: nextSeq(),
+            pitch: chosenPitch,
             startTick: clamped.startTick,
             durationTicks: tech === 'pizz' ? Math.min(clamped.durationTicks, getBeatTicks(m)) : clamped.durationTicks,
             measureIndex: mi,
-            velocity: Math.max(44, Math.min(98, Math.round(sn.velocity * (isBassRole ? 0.92 : 0.82)))),
+            velocity: Math.max(42, Math.min(96, Math.round(sn.velocity * velFactor))),
             role: desiredRole,
+            subRole: secTexture === 'pulse' ? 'pulse' : undefined,
             technique: tech,
             muted,
             reasonJa: reason,
-          });
+          };
+
+          maybeAttachDoubleStop(note, pSpec, isVn2, m, secDsDensity, params.difficulty, isSectionPeak);
+          partDraftNotes[pIdx].push(note);
           partActiveMeasures[pIdx][mi] = true;
+          soundingPcsInMeasure.add(((chosenPitch % 12) + 12) % 12);
+          prevPitchByPart[pIdx] = chosenPitch;
+          lowerPitchesInMeasure.push(chosenPitch);
         }
         partMeasureReasons[pIdx][mi] = reason;
       } else if (melNotes.length > 0 || voiceRes.isMonophonic) {
-        // Synthesize harmonic support from analyzed chord (for monophonic or sparse bars)
-        const pcs = m.chordPcs.length > 0 ? m.chordPcs : [m.chordRootPc, (m.chordRootPc + 4) % 12, (m.chordRootPc + 7) % 12];
-        const pc = isBassRole ? m.chordRootPc : pcs[(remainingIdxs.indexOf(pIdx) + 1) % pcs.length];
-        const targetOct =
-          pSpec.instrument === 'contrabass' ? 36 :
-          pSpec.instrument === 'cello' ? 48 :
-          pSpec.instrument === 'viola' ? 55 : 60;
-        const rawP = Math.floor(targetOct / 12) * 12 + pc;
-        const folded = foldPitchToRange(rawP, prof.minPitch, maxP);
-        if (folded.shifted) foldedCount++;
+        // Synthesize stereoscopic chordal support from analyzed chord
+        const targetPitch = isBassRole
+          ? foldPitchToRange(
+              (pSpec.instrument === 'contrabass' ? 36 : pSpec.instrument === 'cello' ? 48 : 55) +
+                (m.chordBassPc ?? m.chordRootPc),
+              prof.minPitch,
+              maxP,
+            ).pitch
+          : chooseVoiceLeadingPitch({
+              partSpec: pSpec,
+              isViolinII: isVn2,
+              chordPcs: pcs,
+              chordRootPc: m.chordRootPc,
+              prevPitch: prevPitchByPart[pIdx],
+              prevMelPitch: prevMelPitchForVL,
+              curMelPitch: avgMelPitchInMeasure,
+              lowerSoundingPitches: lowerPitchesInMeasure,
+              upperBoundPitch: avgMelPitchInMeasure !== null && pIdx > (ownerIdx ?? 0) ? avgMelPitchInMeasure - 2 : null,
+              preferredPcPriority: priorityList,
+              difficulty: params.difficulty,
+              role: desiredRole,
+            });
 
         const beat = getBeatTicks(m);
-        if (isBassRole || m.arpeggioScore < 0.35) {
-          partDraftNotes[pIdx].push({
-            id: `an-${noteSeq++}`,
-            pitch: folded.pitch,
+        if (isBassRole || secTexture !== 'pulse') {
+          const note: ArrangedNote = {
+            id: nextSeq(),
+            pitch: targetPitch,
             startTick: m.startTick,
             durationTicks: tech === 'pizz' ? Math.min(m.durationTicks, beat) : m.durationTicks,
             measureIndex: mi,
-            velocity: Math.max(48, Math.min(88, Math.round(m.avgVelocity * 0.82))),
+            velocity: Math.max(46, Math.min(86, Math.round(m.avgVelocity * (ownerIdx && ownerIdx > 0 ? 0.72 : 0.8)))),
             role: desiredRole,
             technique: tech,
             muted,
-            reasonJa: voiceRes.isMonophonic ? '単旋律補完：推定和声に基づく低音・内声支え' : reason,
-          });
+            reasonJa: voiceRes.isMonophonic ? '単旋律補完：推定和声に基づく立体弦楽ボイシング' : reason,
+          };
+          maybeAttachDoubleStop(note, pSpec, isVn2, m, secDsDensity, params.difficulty, isSectionPeak);
+          partDraftNotes[pIdx].push(note);
         } else {
-          // Off-beat accompaniment pulse
           for (let b = 0; b < m.beats; b++) {
             const t = m.startTick + b * beat;
             if (t >= m.startTick + m.durationTicks) break;
             const d = Math.min(beat, m.startTick + m.durationTicks - t);
             if (d < gridStep) break;
             partDraftNotes[pIdx].push({
-              id: `an-${noteSeq++}`,
-              pitch: folded.pitch,
+              id: nextSeq(),
+              pitch: targetPitch,
               startTick: t,
-              durationTicks: d,
+              durationTicks: tech === 'pizz' ? Math.min(d, beat) : d,
               measureIndex: mi,
-              velocity: Math.max(46, Math.min(82, Math.round(m.avgVelocity * 0.78))),
+              velocity: Math.max(44, Math.min(82, Math.round(m.avgVelocity * 0.76))),
               role: desiredRole,
+              subRole: 'pulse',
               technique: tech,
               muted,
               reasonJa: reason,
@@ -718,14 +1048,21 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
           }
         }
         partActiveMeasures[pIdx][mi] = true;
+        soundingPcsInMeasure.add(((targetPitch % 12) + 12) % 12);
+        prevPitchByPart[pIdx] = targetPitch;
+        lowerPitchesInMeasure.push(targetPitch);
         partMeasureReasons[pIdx][mi] = voiceRes.isMonophonic
           ? '単旋律補完：推定和声に基づく弦楽テクスチャ'
           : reason;
       }
     }
+
+    if (avgMelPitchInMeasure !== null) {
+      prevMelPitchForVL = avgMelPitchInMeasure;
+    }
   }
 
-  // 4. Guarantee no part is silent for > 80% of active measures
+  // 7. Guarantee no part is silent for > 80% of active measures
   const scoreActiveMeasures = measures.filter(
     (_, mi) => melByMeasure[mi].length + bassByMeasure[mi].length + innerByMeasure[mi].length > 0,
   ).length;
@@ -737,7 +1074,8 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
 
     const pSpec = profile.parts[pIdx];
     const prof = INSTRUMENT_PROFILES[pSpec.instrument];
-    const maxP = getMaxPitchForRole(pSpec.instrument, false, params.difficulty);
+    const isVn2 = isPartViolinII(profile.parts, pIdx);
+    const maxP = getMaxPitchForPart(pSpec.instrument, isVn2, false, params.difficulty);
     let current = activeCount;
     for (let mi = 0; mi < measures.length && current < minRequiredMeasures; mi++) {
       if (partActiveMeasures[pIdx][mi]) continue;
@@ -748,12 +1086,12 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
       const baseOct = pSpec.instrument === 'contrabass' ? 36 : pSpec.instrument === 'cello' ? 48 : 60;
       const folded = foldPitchToRange(baseOct + pc, prof.minPitch, maxP);
       partDraftNotes[pIdx].push({
-        id: `an-${noteSeq++}`,
+        id: nextSeq(),
         pitch: folded.pitch,
         startTick: m.startTick,
         durationTicks: m.durationTicks,
         measureIndex: mi,
-        velocity: 58,
+        velocity: 56,
         role: pIdx === profile.parts.length - 1 ? 'bass' : 'harmony',
         technique: 'arco',
         muted: false,
@@ -765,27 +1103,32 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     }
   }
 
-  if (foldedCount > 0) {
+  if (shiftedCount > 0) {
     warnings.push({
       code: 'WARN_RANGE_FOLDED',
-      title: '楽器の実用音域に合わせてオクターブ調整を行いました',
-      message: `各弦楽器の物理的演奏範囲を超える ${foldedCount} 音を、自然なオクターブ折り返しで実用音域内へ収めました。`,
-      affectedCount: foldedCount,
+      title: '楽器のスイートスポット・実用音域に合わせてフレーズ配置を行いました',
+      message: `各弦楽器の物理的音域と最も共鳴する帯域に合わせ、${shiftedCount} 音をフレーズ単位でオクターブ整合配置しました。`,
+      affectedCount: shiftedCount,
     });
   }
 
-  // 5. Per-part cleanup & physical technique rests BEFORE vertical LIL verification
+  // 8. Per-part cleanup & physical technique rests BEFORE vertical LIL verification
   const cleanNotesByPart: ArrangedNote[][] = profile.parts.map((spec, pIdx) => {
     const prof = INSTRUMENT_PROFILES[spec.instrument];
+    const isVn2 = isPartViolinII(profile.parts, pIdx);
     const notes = partDraftNotes[pIdx];
 
     notes.sort((a, b) => a.startTick - b.startTick || b.pitch - a.pitch);
     const cleanNotes: ArrangedNote[] = [];
     for (const n of notes) {
-      const maxAllowed = getMaxPitchForRole(spec.instrument, n.role === 'melody', params.difficulty);
-      n.pitch = foldPitchToRange(n.pitch, prof.minPitch, maxAllowed).pitch;
+      const maxAllowed = getMaxPitchForPart(spec.instrument, isVn2, n.role === 'melody', params.difficulty);
+      if (n.pitch < prof.minPitch || n.pitch > maxAllowed) {
+        n.pitch = foldPitchToRange(n.pitch, prof.minPitch, maxAllowed).pitch;
+      }
       if (n.doubleStopPitch !== undefined) {
-        n.doubleStopPitch = foldPitchToRange(n.doubleStopPitch, prof.minPitch, maxAllowed).pitch;
+        if (n.doubleStopPitch < prof.minPitch || n.doubleStopPitch > maxAllowed) {
+          n.doubleStopPitch = foldPitchToRange(n.doubleStopPitch, prof.minPitch, maxAllowed).pitch;
+        }
         if (!canPlayDoubleStop(spec.instrument, n.pitch, n.doubleStopPitch, params.difficulty)) {
           n.doubleStopPitch = undefined;
         }
@@ -806,7 +1149,7 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     return cleanNotes;
   });
 
-  // 6. Enforce Low Interval Limits (LIL) & Cello Octet C2-C3 density limit across ALL note onset slices
+  // 9. Enforce Low Interval Limits (LIL) & Cello Octet C2-C3 density limit, strongly protecting melody notes
   let lilResolvedCount = 0;
   const notesByPartAndMeasure: ArrangedNote[][][] = cleanNotesByPart.map((partNotes) => {
     const byM: ArrangedNote[][] = Array.from({ length: measures.length }, () => []);
@@ -864,7 +1207,7 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
           for (let k = 2; k < lowCello.length; k++) {
             const item = lowCello[k];
             const spec = profile.parts[item.pIdx];
-            const maxP = getMaxPitchForRole(spec.instrument, item.note.role === 'melody', params.difficulty);
+            const maxP = getMaxPitchForPart(spec.instrument, false, item.note.role === 'melody', params.difficulty);
             while (item.note.pitch <= 48 && item.note.pitch + 12 <= maxP) {
               item.note.pitch += 12;
               lilResolvedCount++;
@@ -873,7 +1216,6 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
           }
         }
 
-        // Sort so mutable accompaniment / shorter notes are adjusted BEFORE sustained / melody notes
         sounding.sort((a, b) => a.note.pitch - b.note.pitch);
         for (let i = 0; i < sounding.length; i++) {
           for (let j = i + 1; j < sounding.length; j++) {
@@ -881,59 +1223,82 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
             const highItem = sounding[j];
             if (!hasLilViolation(lowItem.note.pitch, highItem.note.pitch)) continue;
 
-            // Choose which note to adjust: prefer adjusting non-melody or shorter note; otherwise higher note
-            const adjustHigh =
-              highItem.note.role !== 'melody' ||
-              lowItem.note.role === 'melody' ||
-              highItem.note.durationTicks <= lowItem.note.durationTicks;
-            const target = adjustHigh ? highItem : lowItem;
-            const spec = profile.parts[target.pIdx];
-            const prof = INSTRUMENT_PROFILES[spec.instrument];
-            const minAllowed =
-              params.ensembleId === 'cello_octet' &&
-              sounding.filter((s) => s !== target && s.note.pitch >= 36 && s.note.pitch <= 48).length >= 2
-                ? 49
-                : prof.minPitch;
-            const maxAllowed = getMaxPitchForRole(spec.instrument, target.note.role === 'melody', params.difficulty);
-            const allOverlaps = collectOverlappingPitches(mi, target.pIdx, target.note);
-            const fixed = makePitchLilSafe(target.note.pitch, allOverlaps, minAllowed, maxAllowed);
-            if (fixed !== target.note.pitch) {
-              target.note.pitch = fixed;
-              lilResolvedCount++;
-              changedInPass = true;
-            } else {
-              // Fallback: adjust the other note of the pair
-              const other = adjustHigh ? lowItem : highItem;
-              const oSpec = profile.parts[other.pIdx];
-              const oProf = INSTRUMENT_PROFILES[oSpec.instrument];
-              const oMin =
+            // Strongly protect melody notes from single-note pitch jumps
+            let target = highItem;
+            let other = lowItem;
+            if (highItem.note.role === 'melody' && lowItem.note.role !== 'melody') {
+              target = lowItem;
+              other = highItem;
+            } else if (lowItem.note.role !== 'melody' && highItem.note.role !== 'melody') {
+              const adjustHigh = highItem.note.durationTicks <= lowItem.note.durationTicks;
+              target = adjustHigh ? highItem : lowItem;
+              other = adjustHigh ? lowItem : highItem;
+            }
+
+            const tryAdjust = (item: { pIdx: number; note: ArrangedNote }): boolean => {
+              const spec = profile.parts[item.pIdx];
+              const prof = INSTRUMENT_PROFILES[spec.instrument];
+              const isVn2 = isPartViolinII(profile.parts, item.pIdx);
+              const allOverlaps = collectOverlappingPitches(mi, item.pIdx, item.note);
+              const minAllowed =
                 params.ensembleId === 'cello_octet' &&
-                sounding.filter((s) => s !== other && s.note.pitch >= 36 && s.note.pitch <= 48).length >= 2
+                allOverlaps.filter((p) => p >= 36 && p <= 48).length >= 2
                   ? 49
-                  : oProf.minPitch;
-              const oMax = getMaxPitchForRole(oSpec.instrument, other.note.role === 'melody', params.difficulty);
-              const oOverlaps = collectOverlappingPitches(mi, other.pIdx, other.note);
-              const oFixed = makePitchLilSafe(other.note.pitch, oOverlaps, oMin, oMax);
-              if (oFixed !== other.note.pitch) {
-                other.note.pitch = oFixed;
+                  : prof.minPitch;
+              const maxAllowed = getMaxPitchForPart(spec.instrument, isVn2, item.note.role === 'melody', params.difficulty);
+              const fixed = makePitchLilSafe(item.note.pitch, allOverlaps, minAllowed, maxAllowed);
+              if (fixed !== item.note.pitch) {
+                item.note.pitch = fixed;
                 lilResolvedCount++;
                 changedInPass = true;
-              } else {
-                // Hard fallback: snap non-melody note to octave/unison/5th of the lowest voice in slice
-                const bassPitch = sounding[0].note.pitch;
-                const nonMel = highItem.note.role !== 'melody' ? highItem : lowItem;
-                const nmSpec = profile.parts[nonMel.pIdx];
-                const nmProf = INSTRUMENT_PROFILES[nmSpec.instrument];
-                const nmMax = getMaxPitchForRole(nmSpec.instrument, nonMel.note.role === 'melody', params.difficulty);
-                let snapped = bassPitch;
-                while (snapped < nmProf.minPitch) snapped += 12;
-                while (snapped + 12 <= nmMax && snapped < nonMel.note.pitch) snapped += 12;
-                if (snapped >= nmProf.minPitch && snapped <= nmMax && snapped !== nonMel.note.pitch) {
-                  nonMel.note.pitch = snapped;
-                  lilResolvedCount++;
-                  changedInPass = true;
-                }
+                return true;
               }
+              return false;
+            };
+
+            if (!tryAdjust(target) && !tryAdjust(other)) {
+              const bassPitch = sounding[0].note.pitch;
+              const nonMel = highItem.note.role !== 'melody' ? highItem : lowItem;
+              const nmSpec = profile.parts[nonMel.pIdx];
+              const nmProf = INSTRUMENT_PROFILES[nmSpec.instrument];
+              const nmOverlaps = collectOverlappingPitches(mi, nonMel.pIdx, nonMel.note);
+              const nmMin =
+                params.ensembleId === 'cello_octet' &&
+                nmOverlaps.filter((p) => p >= 36 && p <= 48).length >= 2
+                  ? 49
+                  : nmProf.minPitch;
+              const nmMax = getMaxPitchForPart(
+                nmSpec.instrument,
+                isPartViolinII(profile.parts, nonMel.pIdx),
+                nonMel.note.role === 'melody',
+                params.difficulty,
+              );
+              let snapped = bassPitch;
+              while (snapped < nmMin) snapped += 12;
+              while (snapped + 12 <= nmMax && snapped < nonMel.note.pitch) snapped += 12;
+              if (snapped >= nmMin && snapped <= nmMax && snapped !== nonMel.note.pitch) {
+                nonMel.note.pitch = snapped;
+                lilResolvedCount++;
+                changedInPass = true;
+              }
+            }
+          }
+        }
+
+        if (params.ensembleId === 'cello_octet') {
+          const lowAfter = sounding
+            .filter((s) => s.note.pitch >= 36 && s.note.pitch <= 48)
+            .sort((a, b) => a.note.pitch - b.note.pitch);
+          for (let k = 2; k < lowAfter.length; k++) {
+            const item = lowAfter[k];
+            const spec = profile.parts[item.pIdx];
+            const maxP = getMaxPitchForPart(spec.instrument, false, item.note.role === 'melody', params.difficulty);
+            const overlaps = collectOverlappingPitches(mi, item.pIdx, item.note);
+            const safeHigh = makePitchLilSafe(item.note.pitch + 12, overlaps, 49, maxP);
+            if (safeHigh !== item.note.pitch) {
+              item.note.pitch = safeHigh;
+              lilResolvedCount++;
+              changedInPass = true;
             }
           }
         }
@@ -951,7 +1316,8 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     });
   }
 
-  // 7. Finalize bowing, slurs, clefs, and double-stop sanity after LIL adjustment
+  // 10. Finalize bowing, slurs, hairpins, clefs, and double-stop sanity
+  const enableCelloTenor = params.enableCelloTenorClef !== false;
   const arrangedParts: ArrangedPart[] = profile.parts.map((spec, pIdx) => {
     const prof = INSTRUMENT_PROFILES[spec.instrument];
     const cleanNotes = cleanNotesByPart[pIdx];
@@ -961,9 +1327,8 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
       }
     }
 
-    applyBowingAndSlurs(cleanNotes, measures);
+    applyExpressiveMarkings(cleanNotes, measures);
 
-    // Compute per-measure clefs
     const measureMaxPitches: (number | null)[] = new Array(measures.length).fill(null);
     const measureAvgPitches: (number | null)[] = new Array(measures.length).fill(null);
     const activeSet = new Set<number>();
@@ -990,6 +1355,7 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
       measures.length,
       measureMaxPitches,
       measureAvgPitches,
+      enableCelloTenor,
     );
 
     return {
@@ -1018,6 +1384,10 @@ export function arrangeScore(normalized: NormalizedScore, params: ArrangeParams)
     divisions: normalized.divisions,
     measures,
     parts: arrangedParts,
+    sections,
+    keyRecommendations,
+    detectedOriginalKey,
+    effectiveKey,
     originalNotes: normalized.originalNotes,
     warnings,
     tracks: normalized.tracks,

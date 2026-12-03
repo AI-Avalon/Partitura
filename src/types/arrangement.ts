@@ -25,6 +25,103 @@ export type BowDirection = 'down' | 'up';
 
 export type DynamicLevel = 'pp' | 'p' | 'mp' | 'mf' | 'f' | 'ff';
 
+export type DoubleStopDensity = 'none' | 'subtle' | 'rich';
+
+export type SectionTextureMode =
+  | 'auto'
+  | 'arpeggio'
+  | 'chorale'
+  | 'pulse'
+  | 'counterpoint'
+  | 'trio_lean';
+
+export type PartRoleOverride =
+  | 'auto'
+  | 'melody'
+  | 'countermelody'
+  | 'arpeggio'
+  | 'harmony'
+  | 'pizz_bass'
+  | 'rest';
+
+export type ChordQuality =
+  | 'maj'
+  | 'min'
+  | 'dom7'
+  | 'maj7'
+  | 'min7'
+  | 'dim'
+  | 'dim7'
+  | 'm7b5'
+  | 'sus4'
+  | 'sus2'
+  | 'aug'
+  | 'add9';
+
+export interface ChordCandidateInfo {
+  symbol: string;
+  rootPc: number;
+  bassPc: number;
+  quality: ChordQuality;
+  pcs: number[];
+  noteNames: string[];
+}
+
+export interface BeatChordInfo {
+  beatIndex: number;
+  symbol: string;
+  rootPc: number;
+  bassPc: number;
+  pcs: number[];
+}
+
+export interface SectionDefinition {
+  index: number;
+  id: string;
+  label: string;
+  startMeasureIndex: number;
+  endMeasureIndex: number;
+  melodyPartIndex: number | null;
+  melodyPartId: string | null;
+  textureMode: Exclude<SectionTextureMode, 'auto'>;
+  transposeSemitones: number;
+}
+
+export interface SectionOverride {
+  melodyPartId?: string | 'none' | 'auto';
+  textureMode?: SectionTextureMode;
+  doubleStopDensity?: DoubleStopDensity | 'auto';
+  allowPizz?: boolean;
+  transposeDelta?: number;
+  partRoles?: Record<string, PartRoleOverride>;
+}
+
+export interface ChordOverride {
+  symbol: string;
+  rootPc: number;
+  bassPc: number;
+  pcs: number[];
+}
+
+export interface KeyRecommendation {
+  semitones: number;
+  fifths: number;
+  mode: 'major' | 'minor';
+  keyNameEn: string;
+  keyNameJa: string;
+  openStringScore: number;
+  sweetSpotScore: number;
+  totalScore: number;
+  reasonJa: string;
+}
+
+export interface KeySignatureSummary {
+  fifths: number;
+  mode: 'major' | 'minor';
+  labelEn: string;
+  labelJa: string;
+}
+
 export interface ScoreMetadata {
   title: string;
   subtitle: string;
@@ -35,10 +132,17 @@ export interface ScoreMetadata {
 export interface ArrangeParams {
   ensembleId: EnsembleId;
   melodyRotation: number; // 0.0 - 1.0
+  melodyRotationEnabled?: boolean;
+  rotationTargetPartIds?: string[];
   countermelodyDensity: number; // 0.0 - 1.0
   pizzUsage: number; // 0.0 - 1.0
   difficulty: number; // 0.0 - 1.0
+  doubleStopDensity?: DoubleStopDensity;
   tempoMultiplier: number; // 0.5 - 1.5
+  transposeSemitones?: number; // -12..+12
+  enableCelloTenorClef?: boolean;
+  sectionOverrides?: Record<number, SectionOverride>;
+  chordOverrides?: Record<number, ChordOverride>;
   selectedTrackIds?: number[];
   metadata: ScoreMetadata;
 }
@@ -56,9 +160,15 @@ export interface MeasureInfo {
   startSeconds: number;
   endSeconds: number;
   sectionLabel: string;
+  sectionIndex?: number;
   chordSymbol: string;
   chordRootPc: number;
+  chordBassPc?: number;
+  chordQuality?: ChordQuality;
   chordPcs: number[];
+  chordNoteNames?: string[];
+  chordCandidates?: ChordCandidateInfo[];
+  beatChords?: BeatChordInfo[];
   arpeggioScore: number;
   subdivisionDensity: number;
   avgVelocity: number;
@@ -76,6 +186,8 @@ export interface NormalizedNote {
   trackIndex: number;
   channel: number;
   voice?: 'melody' | 'bass' | 'inner';
+  octaveSiblingPitch?: number;
+  isOctaveDoubling?: boolean;
 }
 
 export interface TrackSummary {
@@ -111,12 +223,17 @@ export interface ArrangedNote {
   measureIndex: number;
   velocity: number;
   role: NoteRole;
+  subRole?: 'arpeggio' | 'pulse' | 'obbligato';
   technique: TechniqueType;
   muted: boolean;
   slurStart?: boolean;
   slurStop?: boolean;
   bow?: BowDirection;
   dynamic?: DynamicLevel;
+  wedgeStart?: 'crescendo' | 'diminuendo';
+  wedgeStop?: boolean;
+  articulation?: 'staccato' | 'tenuto' | 'accent';
+  fermata?: boolean;
   reasonJa: string;
 }
 
@@ -143,8 +260,14 @@ export interface ArrangementResult {
   divisions: 24 | 120;
   measures: MeasureInfo[];
   parts: ArrangedPart[];
+  sections: SectionDefinition[];
+  keyRecommendations: KeyRecommendation[];
+  detectedOriginalKey: KeySignatureSummary;
+  effectiveKey: KeySignatureSummary;
   originalNotes: NormalizedNote[];
   warnings: NormalizationWarning[];
   tracks: TrackSummary[];
   durationSeconds: number;
+  musicXml?: string;
+  computeMs?: number;
 }

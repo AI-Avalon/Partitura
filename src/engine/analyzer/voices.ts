@@ -9,8 +9,7 @@ export interface VoiceSeparationResult {
 
 /**
  * Separates normalized notes into Melody / Bass / Inner Harmony using
- * a Skyline + Dynamic Programming continuity model.
- * Also handles extreme inputs: pure monophonic melodies or pure block-chord inputs.
+ * a Skyline + Dynamic Programming continuity model with explicit Octave-Doubling detection.
  */
 export function separateVoices(
   inputNotes: NormalizedNote[],
@@ -54,7 +53,6 @@ export function separateVoices(
     });
   }
 
-  // DP tracking previous melody pitch to preserve linear continuity over accompaniment leaps
   let prevMelPitch = slices[0][0].pitch;
   let prevBassPitch = slices[0][slices[0].length - 1].pitch;
 
@@ -87,8 +85,21 @@ export function separateVoices(
         bestMelIdx = i;
       }
     }
-    slice[bestMelIdx].voice = 'melody';
-    prevMelPitch = slice[bestMelIdx].pitch;
+    const melNote = slice[bestMelIdx];
+    melNote.voice = 'melody';
+    prevMelPitch = melNote.pitch;
+
+    // Detect octave doubling of melody (e.g. RH octaves in piano scores)
+    let melOctaveBuddyIdx = -1;
+    for (let i = 0; i < slice.length; i++) {
+      if (i === bestMelIdx) continue;
+      if (slice[i].pitch === melNote.pitch - 12 && Math.abs(slice[i].durationTicks - melNote.durationTicks) <= 120) {
+        melNote.octaveSiblingPitch = slice[i].pitch;
+        slice[i].isOctaveDoubling = true;
+        melOctaveBuddyIdx = i;
+        break;
+      }
+    }
 
     // Choose bass candidate from lowest note(s)
     let bestBassIdx = slice.length - 1;
@@ -96,7 +107,7 @@ export function separateVoices(
     for (let i = slice.length - 1; i >= 0; i--) {
       if (i === bestMelIdx) continue;
       const cand = slice[i];
-      const lowBonus = (slice.length - 1 - i === 0 ? 16 : -6);
+      const lowBonus = slice.length - 1 - i === 0 ? 16 : -6;
       const leapCost = -Math.abs(cand.pitch - prevBassPitch) * 0.7;
       const registerBonus = cand.pitch <= 60 ? 8 : -10;
       const score = lowBonus + leapCost + registerBonus;
@@ -105,8 +116,18 @@ export function separateVoices(
         bestBassIdx = i;
       }
     }
-    slice[bestBassIdx].voice = 'bass';
-    prevBassPitch = slice[bestBassIdx].pitch;
+    const bassNote = slice[bestBassIdx];
+    bassNote.voice = 'bass';
+    prevBassPitch = bassNote.pitch;
+
+    // Detect bass octave doubling (LH octaves) so redundant upper octave isn't misread as inner clutter
+    for (let i = 0; i < slice.length; i++) {
+      if (i === bestMelIdx || i === bestBassIdx || i === melOctaveBuddyIdx) continue;
+      if (slice[i].pitch === bassNote.pitch + 12 && Math.abs(slice[i].durationTicks - bassNote.durationTicks) <= 120) {
+        bassNote.octaveSiblingPitch = slice[i].pitch;
+        slice[i].isOctaveDoubling = true;
+      }
+    }
 
     for (let i = 0; i < slice.length; i++) {
       if (i !== bestMelIdx && i !== bestBassIdx) {
@@ -115,7 +136,6 @@ export function separateVoices(
     }
   }
 
-  // Monophonic enrichment: synthesize chordal accompaniment & bass anchor so all string parts live!
   if (isMonophonic && measures.length > 0) {
     warnings.push({
       code: 'WARN_MONOPHONIC_ENRICHED',
